@@ -1,0 +1,659 @@
+"""Deterministic safety gate for classifying proposed shell commands.
+
+All allowlists, caution triggers, and blocklists live as plain data structures
+at the top of this module so contributors can audit and extend them easily.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+from dataclasses import dataclass
+from typing import Literal
+
+from shell_sensei.models import Context, Verdict
+
+RiskLevel = Literal["safe", "caution", "blocked"]
+
+# ---------------------------------------------------------------------------
+# Rule tables (plain data structures for easy auditing and extension)
+# ---------------------------------------------------------------------------
+
+SAFE_COMMANDS: frozenset[str] = frozenset(
+    {
+        "ls",
+        "pwd",
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "du",
+        "df",
+        "free",
+        "uptime",
+        "whoami",
+        "uname",
+        "date",
+        "which",
+        "echo",
+        "sort",
+        "uniq",
+        "grep",
+        "ps",
+        "lsof",
+        "ss",
+        "netstat",
+    }
+)
+
+SAFE_WINDOWS_COMMANDS: frozenset[str] = frozenset(
+    {
+        "get-childitem",
+        "get-process",
+        "get-content",
+        "get-psdrive",
+        "dir",
+        "type",
+        "tasklist",
+    }
+)
+
+SAFE_SUBCOMMANDS: dict[str, frozenset[tuple[str, ...]]] = {
+    "git": frozenset(
+        {
+            ("status",),
+            ("log",),
+            ("diff",),
+            ("show",),
+            ("branch",),
+            ("remote", "-v"),
+        }
+    ),
+    "docker": frozenset(
+        {
+            ("ps",),
+            ("images",),
+            ("system", "df"),
+            ("version",),
+            ("info",),
+            ("inspect",),
+            ("logs",),
+            ("volume", "ls"),
+            ("network", "ls"),
+            ("container", "ls"),
+            ("image", "ls"),
+        }
+    ),
+    "ip": frozenset(
+        {
+            ("addr",),
+            ("address",),
+            ("a",),
+        }
+    ),
+    "code": frozenset({("--list-extensions",), ("--version",), ("-v",)}),
+    "pip": frozenset({("list",), ("show",), ("--version",), ("-V",)}),
+    "pip3": frozenset({("list",), ("show",), ("--version",), ("-V",)}),
+    "npm": frozenset({("list",), ("ls",), ("--version",), ("-v",)}),
+    "uv": frozenset({("--version",), ("-V",), ("pip", "list"), ("pip", "show")}),
+}
+
+VERSION_FLAGS: frozenset[str] = frozenset({"--version", "-V", "-v"})
+
+VERSION_SAFE_TOOLS: frozenset[str] = frozenset(
+    {
+        "python",
+        "python3",
+        "node",
+        "npm",
+        "uv",
+        "pip",
+        "pip3",
+        "git",
+        "docker",
+        "code",
+        "go",
+        "rustc",
+        "cargo",
+        "ruff",
+        "mypy",
+        "pytest",
+    }
+)
+
+FIND_DANGEROUS_FLAGS: frozenset[str] = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
+
+GIT_BRANCH_MUTATING_FLAGS: frozenset[str] = frozenset(
+    {"-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"}
+)
+
+IP_MUTATING_ACTIONS: frozenset[str] = frozenset({"add", "del", "delete", "set", "flush", "change"})
+
+CAUTION_COMMANDS: frozenset[str] = frozenset(
+    {
+        "sudo",
+        "rm",
+        "mv",
+        "cp",
+        "kill",
+        "pkill",
+        "killall",
+        "chmod",
+        "chown",
+        "eval",
+        "exec",
+        "curl",
+        "wget",
+    }
+)
+
+SHELL_INTERPRETERS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+
+PACKAGE_MUTATING_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "pip": frozenset({"install", "uninstall"}),
+    "pip3": frozenset({"install", "uninstall"}),
+    "npm": frozenset({"install", "i", "uninstall", "remove", "rm"}),
+    "brew": frozenset({"install", "uninstall", "reinstall", "upgrade"}),
+    "apt": frozenset({"install", "remove", "purge", "upgrade", "dist-upgrade"}),
+    "apt-get": frozenset({"install", "remove", "purge", "upgrade", "dist-upgrade"}),
+}
+
+BLOCKED_COMMANDS: frozenset[str] = frozenset(
+    {
+        "shutdown",
+        "reboot",
+        "halt",
+        "poweroff",
+        "fdisk",
+        "parted",
+        "wipefs",
+        "diskpart",
+        "format-volume",
+    }
+)
+
+BLOCKED_COMMAND_PREFIXES: tuple[str, ...] = ("mkfs",)
+
+BLOCKED_RM_TARGETS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/*",
+        "~",
+        "~/",
+        "~/*",
+        "$home",
+        "${home}",
+        "$home/*",
+        "${home}/*",
+        "*",
+        ".",
+        "..",
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/var",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/root",
+        "/system",
+        "/applications",
+        "/library",
+        "/private",
+        "/private/etc",
+        "/private/var",
+    }
+)
+
+BLOCKED_SYSTEM_PREFIXES: tuple[str, ...] = (
+    "/etc/",
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/lib/",
+    "/lib64/",
+    "/var/",
+    "/boot/",
+)
+
+BLOCKED_CHMOD_CHOWN_TARGETS: frozenset[str] = frozenset({"/", "/*"})
+
+BLOCKED_PIPE_DOWNLOADERS: frozenset[str] = frozenset({"curl", "wget"})
+BLOCKED_PIPE_INTERPRETERS: frozenset[str] = frozenset(
+    {"sh", "bash", "zsh", "dash", "ksh", "python", "python3", "perl", "ruby", "node"}
+)
+
+WINDOWS_DRIVE_ROOT_RE = re.compile(r"^(?:[a-z]:)?[\\/]+\*?$", re.IGNORECASE)
+FORK_BOMB_PATTERNS: tuple[str, ...] = (":(){", "%0|%0")
+
+_LEVEL_RANK: dict[RiskLevel, int] = {"safe": 0, "caution": 1, "blocked": 2}
+
+
+@dataclass(frozen=True)
+class _Segment:
+    raw: str
+    via_pipe_from_prev: bool
+
+
+def _worst_level(a: RiskLevel, b: RiskLevel) -> RiskLevel:
+    return a if _LEVEL_RANK[a] >= _LEVEL_RANK[b] else b
+
+
+def _scan_and_split(command: str) -> tuple[list[_Segment], list[str], RiskLevel, bool]:
+    """Scan unquoted shell operators and split command into segments.
+
+    Returns (segments, caution_reasons, min_level, unclosed_quote).
+    """
+    reasons: list[str] = []
+    min_level: RiskLevel = "safe"
+
+    compact = re.sub(r"\s+", "", command)
+    if any(pat in compact for pat in FORK_BOMB_PATTERNS):
+        return [], ["Fork bomb pattern detected"], "blocked", False
+
+    segments: list[_Segment] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    via_pipe = False
+    i = 0
+    n = len(command)
+
+    def flush(next_via_pipe: bool) -> None:
+        nonlocal via_pipe
+        text = "".join(buf).strip()
+        buf.clear()
+        if text:
+            segments.append(_Segment(raw=text, via_pipe_from_prev=via_pipe))
+        via_pipe = next_via_pipe
+
+    while i < n:
+        ch = command[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+
+        # Command substitution executes inside double quotes too, only literal in single quotes.
+        if not in_single and (ch == "`" or (ch == "$" and i + 1 < n and command[i + 1] == "(")):
+            min_level = _worst_level(min_level, "caution")
+            reasons.append("Contains command substitution")
+
+        if not in_single and not in_double:
+            two = command[i : i + 2]
+            if two in ("&&", "||"):
+                flush(False)
+                i += 2
+                continue
+            if ch in (";", "\n"):
+                flush(False)
+                i += 1
+                continue
+            if ch == "|":
+                flush(True)
+                i += 1
+                continue
+            if two == "&>":
+                min_level = _worst_level(min_level, "caution")
+                reasons.append("Contains output redirection")
+                buf.append(two)
+                i += 2
+                continue
+            if ch == ">":
+                min_level = _worst_level(min_level, "caution")
+                reasons.append("Contains output redirection")
+                if two == ">>":
+                    buf.append(two)
+                    i += 2
+                    continue
+            if ch == "&" and not (i > 0 and command[i - 1] == ">"):
+                flush(False)
+                i += 1
+                continue
+
+        buf.append(ch)
+        i += 1
+
+    flush(False)
+    unclosed = in_single or in_double
+    return segments, reasons, min_level, unclosed
+
+
+def _base_command_name(token: str) -> str:
+    name = os.path.basename(token).lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name
+
+
+def _strip_sudo(tokens: list[str]) -> tuple[list[str], bool]:
+    """Strip leading sudo and its options so underlying destructive commands are still caught."""
+    if not tokens or _base_command_name(tokens[0]) != "sudo":
+        return tokens, False
+
+    idx = 1
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        flag = tokens[idx]
+        idx += 1
+        if flag in ("-u", "-g", "-h", "-p", "-C", "-T") and idx < len(tokens):
+            idx += 1
+    return tokens[idx:], True
+
+
+def _normalize_rm_target(target: str) -> str:
+    cleaned = target.strip().strip("\"'")
+    lower = cleaned.lower()
+    if lower in ("/", "/*", "~", "~/", "~/*"):
+        return lower
+    if lower.rstrip("/") in BLOCKED_RM_TARGETS:
+        return lower.rstrip("/") or "/"
+    return lower
+
+
+def _is_blocked_rm_target(target: str) -> bool:
+    norm = _normalize_rm_target(target)
+    if norm in BLOCKED_RM_TARGETS:
+        return True
+    return any(norm.startswith(prefix) for prefix in BLOCKED_SYSTEM_PREFIXES)
+
+
+def _classify_rm(tokens: list[str]) -> Verdict:
+    has_recursive = False
+    has_force = False
+    targets: list[str] = []
+    parsing_flags = True
+
+    for tok in tokens[1:]:
+        if parsing_flags and tok == "--":
+            parsing_flags = False
+            continue
+        if parsing_flags and tok.startswith("--"):
+            if tok == "--recursive":
+                has_recursive = True
+            elif tok == "--force":
+                has_force = True
+            continue
+        if parsing_flags and tok.startswith("-") and len(tok) > 1:
+            chars = tok[1:].lower()
+            if "r" in chars:
+                has_recursive = True
+            if "f" in chars:
+                has_force = True
+            continue
+        targets.append(tok)
+
+    if (has_recursive or has_force) and any(_is_blocked_rm_target(t) for t in targets):
+        return Verdict(
+            level="blocked",
+            reasons=["Blocked destructive rm targeting root, home, wildcard, or system directory"],
+        )
+    return Verdict(level="caution", reasons=["Uses rm (deletes files)"])
+
+
+def _classify_chmod_chown(cmd: str, tokens: list[str]) -> Verdict:
+    recursive = any(
+        tok == "--recursive" or (tok.startswith("-") and not tok.startswith("--") and "R" in tok)
+        for tok in tokens[1:]
+    )
+    operands = [t for t in tokens[1:] if not t.startswith("-")]
+    if recursive and any(
+        t.rstrip("/") in ("", "/") or t in BLOCKED_CHMOD_CHOWN_TARGETS for t in operands
+    ):
+        return Verdict(
+            level="blocked",
+            reasons=[f"Blocked recursive {cmd} targeting root directory"],
+        )
+    return Verdict(level="caution", reasons=[f"Modifies file permissions/ownership via {cmd}"])
+
+
+def _classify_windows_delete(cmd: str, tokens: list[str]) -> Verdict:
+    lower_tokens = [t.lower() for t in tokens[1:]]
+    if cmd == "remove-item":
+        has_recurse = "-recurse" in lower_tokens or "-r" in lower_tokens
+        has_force = "-force" in lower_tokens or "-fo" in lower_tokens
+        has_drive_root = any(
+            WINDOWS_DRIVE_ROOT_RE.match(t) for t in lower_tokens if not t.startswith("-")
+        )
+        if has_recurse and has_force and has_drive_root:
+            return Verdict(
+                level="blocked",
+                reasons=["Blocked recursive forced Remove-Item on a drive root"],
+            )
+        return Verdict(level="caution", reasons=["Uses Remove-Item (deletes files)"])
+
+    if cmd in ("del", "erase"):
+        has_s = "/s" in lower_tokens
+        has_q = "/q" in lower_tokens
+        has_drive_root = any(
+            WINDOWS_DRIVE_ROOT_RE.match(t) for t in lower_tokens if not t.startswith("/")
+        )
+        if has_s and has_q and has_drive_root:
+            return Verdict(
+                level="blocked", reasons=["Blocked silent recursive del on a drive root"]
+            )
+        return Verdict(level="caution", reasons=[f"Uses {cmd} (deletes files)"])
+
+    return Verdict(level="caution", reasons=[f"Unknown Windows command '{cmd}'"])
+
+
+def _classify_git(tokens: list[str]) -> Verdict:
+    args = [t for t in tokens[1:] if t]
+    if not args:
+        return Verdict(level="caution", reasons=["Bare git command without read-only subcommand"])
+
+    sub = args[0].lower()
+    if sub == "branch":
+        if any(flag in GIT_BRANCH_MUTATING_FLAGS for flag in args[1:]):
+            return Verdict(level="caution", reasons=["Mutating git branch operation"])
+        return Verdict(level="safe", reasons=["Read-only git branch listing"])
+
+    if sub == "remote":
+        if len(args) >= 2 and args[1] in ("-v", "--verbose"):
+            return Verdict(level="safe", reasons=["Read-only git remote -v"])
+        return Verdict(level="caution", reasons=["Non-read-only git remote operation"])
+
+    if (sub,) in SAFE_SUBCOMMANDS["git"]:
+        return Verdict(level="safe", reasons=[f"Read-only git {sub}"])
+
+    return Verdict(level="caution", reasons=[f"Mutating or non-allowlisted git {sub}"])
+
+
+def _classify_docker(tokens: list[str]) -> Verdict:
+    args = [t.lower() for t in tokens[1:] if not t.startswith("-")]
+    if not args:
+        return Verdict(level="caution", reasons=["Bare docker command"])
+    if len(args) >= 2 and (args[0], args[1]) in SAFE_SUBCOMMANDS["docker"]:
+        return Verdict(level="safe", reasons=[f"Read-only docker {args[0]} {args[1]}"])
+    if (args[0],) in SAFE_SUBCOMMANDS["docker"]:
+        return Verdict(level="safe", reasons=[f"Read-only docker {args[0]}"])
+    return Verdict(
+        level="caution", reasons=[f"Mutating or non-allowlisted docker {' '.join(args[:2])}"]
+    )
+
+
+def _classify_ip(tokens: list[str]) -> Verdict:
+    args = [t.lower() for t in tokens[1:] if not t.startswith("-")]
+    if args and (args[0],) in SAFE_SUBCOMMANDS["ip"]:
+        if any(act in IP_MUTATING_ACTIONS for act in args[1:]):
+            return Verdict(level="caution", reasons=["Mutating ip addr operation"])
+        return Verdict(level="safe", reasons=["Read-only ip addr inspection"])
+    return Verdict(level="caution", reasons=["Non-allowlisted ip command"])
+
+
+def _classify_find(tokens: list[str]) -> Verdict:
+    for tok in tokens[1:]:
+        if tok.lower() in FIND_DANGEROUS_FLAGS:
+            return Verdict(level="caution", reasons=[f"find uses {tok}"])
+    return Verdict(level="safe", reasons=["Read-only find query"])
+
+
+def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
+    if not tokens:
+        return Verdict(level="caution", reasons=["Empty command segment"])
+
+    unwrapped, had_sudo = _strip_sudo(tokens)
+    reasons: list[str] = ["Uses sudo (elevated privileges)"] if had_sudo else []
+    min_level: RiskLevel = "caution" if had_sudo else "safe"
+
+    if not unwrapped:
+        return Verdict(level="caution", reasons=reasons or ["Incomplete sudo command"])
+
+    cmd = _base_command_name(unwrapped[0])
+
+    if cmd in BLOCKED_COMMANDS or cmd.startswith(BLOCKED_COMMAND_PREFIXES):
+        return Verdict(level="blocked", reasons=[f"Blocked dangerous command '{cmd}'"])
+
+    if cmd == "rm":
+        v = _classify_rm(unwrapped)
+        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+
+    if cmd == "dd":
+        if any(t.lower().startswith("of=/dev/") or t.lower() == "of=/dev" for t in unwrapped[1:]):
+            return Verdict(level="blocked", reasons=["Blocked dd writing directly to /dev device"])
+        return Verdict(level="caution", reasons=[*reasons, "Uses dd"])
+
+    if cmd in ("chmod", "chown"):
+        v = _classify_chmod_chown(cmd, unwrapped)
+        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+
+    if cmd in ("remove-item", "del", "erase"):
+        v = _classify_windows_delete(cmd, unwrapped)
+        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+
+    if cmd in SHELL_INTERPRETERS and "-c" in unwrapped[1:]:
+        return Verdict(level="caution", reasons=[*reasons, f"Executes inline script via {cmd} -c"])
+
+    if cmd in CAUTION_COMMANDS:
+        return Verdict(
+            level="caution", reasons=[*reasons, f"Command '{cmd}' requires confirmation"]
+        )
+
+    if cmd == "find":
+        v = _classify_find(unwrapped)
+        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+
+    if cmd == "git":
+        v = _classify_git(unwrapped)
+        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+
+    if cmd == "docker":
+        v = _classify_docker(unwrapped)
+        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+
+    if cmd == "ip":
+        v = _classify_ip(unwrapped)
+        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+
+    if cmd in VERSION_SAFE_TOOLS and len(unwrapped) == 2 and unwrapped[1] in VERSION_FLAGS:
+        return Verdict(
+            level=_worst_level(min_level, "safe"),
+            reasons=[*reasons, f"Version check for {cmd}"],
+        )
+
+    if cmd in SAFE_SUBCOMMANDS:
+        args_tuple = tuple(unwrapped[1:])
+        for allowed in SAFE_SUBCOMMANDS[cmd]:
+            if args_tuple[: len(allowed)] == allowed:
+                return Verdict(
+                    level=_worst_level(min_level, "safe"),
+                    reasons=[*reasons, f"Read-only {cmd} {' '.join(allowed)}"],
+                )
+
+    if (
+        cmd in PACKAGE_MUTATING_SUBCOMMANDS
+        and unwrapped[1:]
+        and unwrapped[1].lower() in PACKAGE_MUTATING_SUBCOMMANDS[cmd]
+    ):
+        return Verdict(level="caution", reasons=[*reasons, f"Package modification via {cmd}"])
+
+    if cmd in SAFE_COMMANDS or cmd in SAFE_WINDOWS_COMMANDS:
+        return Verdict(
+            level=_worst_level(min_level, "safe"),
+            reasons=[*reasons, f"Read-only command '{cmd}'"],
+        )
+
+    return Verdict(
+        level="caution", reasons=[*reasons, f"Command '{cmd}' is not on the safe allowlist"]
+    )
+
+
+def classify(command: str, ctx: Context) -> Verdict:
+    """Classify a proposed command into 'safe', 'caution', or 'blocked'.
+
+    This function is pure and deterministic: no network, no subprocesses, no I/O.
+    """
+    stripped = command.strip()
+    if not stripped:
+        return Verdict(level="caution", reasons=["Empty command"])
+
+    segments, scan_reasons, overall_level, unclosed = _scan_and_split(stripped)
+    if overall_level == "blocked":
+        return Verdict(level="blocked", reasons=scan_reasons)
+
+    if unclosed:
+        return Verdict(
+            level="caution", reasons=["Could not parse shell command cleanly (unclosed quote)"]
+        )
+
+    if not segments:
+        return Verdict(level="caution", reasons=scan_reasons or ["Empty command"])
+
+    posix_mode = ctx.shell.lower() not in ("powershell", "cmd")
+    all_reasons: list[str] = list(scan_reasons)
+    prev_cmds: list[str] = []
+
+    for seg in segments:
+        try:
+            tokens = shlex.split(seg.raw, posix=posix_mode)
+        except ValueError:
+            overall_level = _worst_level(overall_level, "caution")
+            all_reasons.append("Could not parse segment with shlex")
+            prev_cmds.append("")
+            continue
+
+        unwrapped, _ = _strip_sudo(tokens)
+        base_cmd = _base_command_name(unwrapped[0]) if unwrapped else ""
+
+        if (
+            seg.via_pipe_from_prev
+            and prev_cmds
+            and prev_cmds[-1] in BLOCKED_PIPE_DOWNLOADERS
+            and base_cmd in BLOCKED_PIPE_INTERPRETERS
+        ):
+            return Verdict(
+                level="blocked",
+                reasons=[f"Blocked remote script pipe from {prev_cmds[-1]} into {base_cmd}"],
+            )
+
+        seg_verdict = _classify_segment(tokens, ctx)
+        overall_level = _worst_level(overall_level, seg_verdict.level)
+        all_reasons.extend(seg_verdict.reasons)
+        prev_cmds.append(base_cmd)
+
+    deduped_reasons = list(dict.fromkeys(all_reasons))
+    return Verdict(level=overall_level, reasons=deduped_reasons or ["Classified"])
