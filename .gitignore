@@ -1,0 +1,30 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments & uv
+.venv/
+venv/
+ENV/
+
+# Build & distribution
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Secrets & local env
+.env
+.env.*
+
+# IDE / OS
+.DS_Store
+.vscode/
+.idea/
+
+# Tool logs
+*.log
