@@ -1,0 +1,119 @@
+"""Rich terminal UI helpers and ANSI startup banner for shell-sensei."""
+
+from __future__ import annotations
+
+import sys
+
+from rich.console import Console
+from rich.text import Text
+
+from shell_sensei import __version__
+from shell_sensei.models import CommandSuggestion, Verdict
+
+# ANSI Shadow logo matching the SHELL-SENSEI startup banner (6 rows x 92 columns).
+BANNER_LINES: tuple[str, ...] = (
+    "███████╗██╗  ██╗███████╗██╗     ██╗           ███████╗███████╗███╗   ██╗███████╗███████╗██╗",
+    "██╔════╝██║  ██║██╔════╝██║     ██║           ██╔════╝██╔════╝████╗  ██║██╔════╝██╔════╝██║",
+    "███████╗███████║█████╗  ██║     ██║     █████╗███████╗█████╗  ██╔██╗ ██║███████╗█████╗  ██║",
+    "╚════██║██╔══██║██╔══╝  ██║     ██║     ╚════╝╚════██║██╔══╝  ██║╚██╗██║╚════██║██╔══╝  ██║",
+    "███████║██║  ██║███████╗███████╗███████╗      ███████║███████╗██║ ╚████║███████║███████╗██║",
+    "╚══════╝╚═╝  ╚═╝╚══════╝╚══════╝╚══════╝      ╚══════╝╚══════╝╚═╝  ╚═══╝╚══════╝╚══════╝╚═╝",
+)
+
+ASCII_FALLBACK_BANNER = (
+    "  ____  _   _ _____ _     _       ____  _____ _   _ ____  _____ ___\n"
+    " / ___|| | | | ____| |   | |     / ___|| ____| \\ | / ___|| ____|_ _|\n"
+    " \\___ \\| |_| |  _| | |   | | ____\\___ \\|  _| |  \\| \\___ \\|  _|  | |\n"
+    "  ___) |  _  | |___| |___| ||_____|__) | |___| |\\  |___) | |___ | |\n"
+    " |____/|_| |_|_____|_____|_____| |____/|_____|_| \\_|____/|_____|___|"
+)
+
+_SAFETY_STYLES: dict[str, str] = {
+    "safe": "bold green",
+    "caution": "bold yellow",
+    "blocked": "bold red",
+}
+
+_default_console = Console(stderr=True)
+
+
+def _supports_unicode_blocks(console: Console) -> bool:
+    encoding = console.encoding or getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        "█╔╗╚═║".encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        return False
+    return True
+
+
+def print_banner(console: Console | None = None) -> None:
+    """Render the SHELL-SENSEI startup banner so users see the CLI has started."""
+    target = console or _default_console
+    if _supports_unicode_blocks(target):
+        for idx, line in enumerate(BANNER_LINES):
+            style = "bold cyan" if idx < 3 else "cyan"
+            target.print(Text(line, style=style), highlight=False)
+    else:
+        target.print(Text(ASCII_FALLBACK_BANNER, style="bold cyan"), highlight=False)
+    target.print(
+        Text(f"  shell-sensei v{__version__} · natural-language shell assistant", style="dim"),
+        highlight=False,
+    )
+    target.print()
+
+
+def print_command_plan(
+    suggestion: CommandSuggestion,
+    verdict: Verdict,
+    show_explain: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Display the proposed command, explanation, safety verdict, and optional flag breakdown."""
+    target = console or _default_console
+    safety_style = _SAFETY_STYLES.get(verdict.level, "bold white")
+
+    target.print(f"  [bold cyan]{'command':<10}[/bold cyan]{suggestion.command}")
+    target.print(f"  [bold cyan]{'why':<10}[/bold cyan]{suggestion.explanation}")
+    target.print(
+        f"  [bold cyan]{'safety':<10}[/bold cyan][{safety_style}]{verdict.level}[/{safety_style}]"
+    )
+
+    if verdict.level != "safe" and verdict.reasons:
+        target.print(
+            f"  [bold cyan]{'reason':<10}[/bold cyan][dim]{'; '.join(verdict.reasons)}[/dim]"
+        )
+
+    if show_explain and suggestion.flag_breakdown:
+        target.print(f"  [bold cyan]{'flags':<10}[/bold cyan]")
+        for item in suggestion.flag_breakdown:
+            target.print(f"              [dim]• {item}[/dim]")
+
+    target.print()
+
+
+def print_answer(summary: str, console: Console | None = None) -> None:
+    """Print the plain-English answer produced from command output."""
+    target = console or _default_console
+    target.print()
+    target.print(f"  [bold green]{'answer':<10}[/bold green]{summary}")
+
+
+def print_clarification(question: str, console: Console | None = None) -> None:
+    """Print a clarification question when no command could be generated safely."""
+    target = console or _default_console
+    target.print(f"  [bold yellow]{'clarify':<10}[/bold yellow]{question}")
+
+
+def print_error(message: str, console: Console | None = None) -> None:
+    """Print a short error message."""
+    target = console or _default_console
+    target.print(f"  [bold red]{'error':<10}[/bold red]{message}")
+
+
+def confirm_execution(command: str) -> bool:
+    """Prompt the user for explicit confirmation before running a CAUTION command."""
+    try:
+        answer = input(f"  Run cautious command `{command}`? [y/N]: ")
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in ("y", "yes")
