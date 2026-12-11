@@ -26,7 +26,8 @@ uv run sensei --dry-run "show disk usage by folder"
 
 - Entry points: `shell-sensei` and `sensei`
 - Subcommands: `doctor`, `config`
-- Flags: `--dry-run` / `-n`, `--yes` / `-y`, `--raw`, `--explain`, `--model` / `-m`, `--version` / `-V`
+- Flags: `--dry-run` / `-n`, `--yes` / `-y`, `--raw`, `--explain`, `--model` / `-m`, `--interactive` / `-i`, `--version` / `-V`
+- Interactive mode (`--interactive` / `-i`) runs a `sensei> ` loop with shared launch flags and exits cleanly on `exit`, `quit`, `EOF`, or `KeyboardInterrupt`.
 - Exit codes:
   - `0` success
   - `1` error (config/LLM/input failure)

@@ -51,6 +51,7 @@ def test_help_flag() -> None:
     result = runner.invoke(cli.app, ["--help"])
     assert result.exit_code == 0
     assert "shell-sensei" in result.stdout
+    assert "--interactive" in result.stdout
 
 
 def test_no_args_shows_help() -> None:
@@ -746,3 +747,214 @@ def test_importing_cli_does_not_import_litellm() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_interactive_basic_single_prompt_and_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch, model="openai/gpt-4o-mini")
+    banner_calls = 0
+    propose_prompts: list[str] = []
+    run_commands: list[str] = []
+
+    def fake_banner() -> None:
+        nonlocal banner_calls
+        banner_calls += 1
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        propose_prompts.append(prompt)
+        return CommandSuggestion(command="ls", explanation="List files.", reads_only=True)
+
+    def fake_run(command: str, **kwargs: object) -> ExecutionResult:
+        run_commands.append(command)
+        return ExecutionResult(returncode=0, stdout="a.txt\n", stderr="", combined_output="a.txt\n")
+
+    monkeypatch.setattr(cli, "print_banner", fake_banner)
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(cli, "run_command", fake_run)
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "summary text")
+
+    result = runner.invoke(cli.app, ["--interactive"], input="list files\nexit\n")
+    assert result.exit_code == 0
+    assert banner_calls == 1
+    assert propose_prompts == ["list files"]
+    assert run_commands == ["ls"]
+    assert "summary text" in result.output
+
+
+def test_interactive_multiple_lines_and_quit(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    propose_prompts: list[str] = []
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        propose_prompts.append(prompt)
+        cmd = "ls" if "files" in prompt else "git status -s"
+        return CommandSuggestion(command=cmd, explanation="Read-only check.", reads_only=True)
+
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "ok")
+
+    result = runner.invoke(cli.app, ["-i"], input="list files\nshow git status\nquit\n")
+    assert result.exit_code == 0
+    assert propose_prompts == ["list files", "show git status"]
+
+
+def test_interactive_skips_empty_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: pytest.fail("propose_command must not run on blank lines"),
+    )
+
+    result = runner.invoke(cli.app, ["--interactive"], input="\n\n   \nexit\n")
+    assert result.exit_code == 0
+
+
+def test_interactive_eof_and_keyboard_interrupt_end_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    propose_prompts: list[str] = []
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        propose_prompts.append(prompt)
+        return CommandSuggestion(command="ls", explanation="List.", reads_only=True)
+
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "ok")
+
+    eof_result = runner.invoke(cli.app, ["--interactive"], input="list files\n")
+    assert eof_result.exit_code == 0
+    assert propose_prompts == ["list files"]
+
+    def raise_interrupt(_prompt: str = "") -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", raise_interrupt)
+    kb_result = runner.invoke(cli.app, ["--interactive"])
+    assert kb_result.exit_code == 0
+
+
+def test_interactive_per_request_llm_error_continues_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    responses: list[CommandSuggestion | LLMError] = [
+        LLMError("boom"),
+        CommandSuggestion(command="ls", explanation="List files.", reads_only=True),
+    ]
+    run_commands: list[str] = []
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        item = responses.pop(0)
+        if isinstance(item, LLMError):
+            raise item
+        return item
+
+    def fake_run(command: str, **kwargs: object) -> ExecutionResult:
+        run_commands.append(command)
+        return ExecutionResult(returncode=0, stdout="", stderr="", combined_output="")
+
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(cli, "run_command", fake_run)
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "second succeeded")
+
+    result = runner.invoke(cli.app, ["-i"], input="first broken\nsecond safe\nexit\n")
+    assert result.exit_code == 0
+    assert "boom" in result.output
+    assert run_commands == ["ls"]
+    assert "second succeeded" in result.output
+
+
+def test_interactive_blocked_line_continues_loop_even_with_yes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    suggestions = [
+        CommandSuggestion(command="rm -rf /", explanation="Wipe disk.", reads_only=False),
+        CommandSuggestion(command="ls", explanation="List files.", reads_only=True),
+    ]
+    run_commands: list[str] = []
+
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(cli, "propose_command", lambda *a, **kw: suggestions.pop(0))
+
+    def fake_run(command: str, **kwargs: object) -> ExecutionResult:
+        run_commands.append(command)
+        return ExecutionResult(returncode=0, stdout="", stderr="", combined_output="")
+
+    monkeypatch.setattr(cli, "run_command", fake_run)
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "safe ran")
+
+    result = runner.invoke(
+        cli.app,
+        ["--interactive", "--yes"],
+        input="wipe disk\nlist files\nexit\n",
+    )
+    assert result.exit_code == 0
+    assert "blocked" in result.output.lower()
+    assert run_commands == ["ls"]
+    assert "safe ran" in result.output
+
+
+def test_interactive_with_prompt_args_conflicts_and_exits_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: pytest.fail("propose_command must not run on interactive+prompt conflict"),
+    )
+
+    result = runner.invoke(cli.app, ["--interactive", "list", "files"])
+    assert result.exit_code == 1
+    lowered = result.output.lower()
+    assert "interactive" in lowered
+    assert "prompt" in lowered
+
+
+def test_interactive_session_flags_and_failure_continue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch, model="gemini/gemini-3.5-flash-lite")
+    seen_models: list[str] = []
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        seen_models.append(model)
+        return CommandSuggestion(
+            command="ls -lh",
+            explanation="List files with sizes.",
+            reads_only=True,
+            flag_breakdown=["-lh: human-readable long format"],
+        )
+
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: pytest.fail("run_command must not run in --dry-run session"),
+    )
+
+    result = runner.invoke(
+        cli.app,
+        ["--interactive", "--dry-run", "--explain", "--model", "openai/gpt-4o-mini"],
+        input="first prompt\nsecond prompt\nexit\n",
+    )
+    assert result.exit_code == 0
+    assert seen_models == ["openai/gpt-4o-mini", "openai/gpt-4o-mini"]
+    assert "-lh: human-readable long format" in result.output
+    assert "dry-run" in result.output.lower()

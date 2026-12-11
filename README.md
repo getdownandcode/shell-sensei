@@ -113,6 +113,16 @@ uv run sensei show the last 5 git commits
 uv run sensei --explain "find python files in src"
 ```
 
+### Interactive mode
+
+Launch a continuous `sensei> ` prompt session with `--interactive` (`-i`)—or `uv run sensei --interactive` inside the repo:
+
+```bash
+uv run sensei --interactive
+```
+
+The banner prints once at startup, and you can enter requests line by line. Any session flags passed at launch (`--dry-run`, `--yes`, `--raw`, `--explain`, `--model`) apply to every line. Per-request errors or `blocked` commands are reported without ending the session; type `exit` or `quit` (or press `Ctrl-D` / `Ctrl-C`) to leave.
+
 ## CLI Flags & Subcommands
 
 Place root flags before the prompt:
@@ -124,6 +134,7 @@ Place root flags before the prompt:
 | `--raw` | | Stream command output live without calling the LLM to summarize it |
 | `--explain` | | Show per-flag breakdown (`flag_breakdown`) in the command plan |
 | `--model` | `-m` | Override the configured `provider/model` for this request |
+| `--interactive` | `-i` | Start an interactive `sensei> ` loop (`exit`/`quit` to leave) |
 | `--version` | `-V` | Print the `shell-sensei` version and exit |
 
 Subcommands:

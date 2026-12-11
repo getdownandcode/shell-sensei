@@ -82,6 +82,91 @@ def _escalate_if_mutating(verdict: Verdict, reads_only: bool) -> Verdict:
     return verdict
 
 
+def _resolve_model(model_opt: str | None, default_model: str) -> str:
+    """Return a validated model override or fall back to the configured default."""
+    if model_opt is None:
+        return default_model
+    resolved = model_opt.strip()
+    if not resolved:
+        print_error("Model name must not be empty.")
+        raise typer.Exit(code=1)
+    return resolved
+
+
+def _start_session(model_opt: str | None) -> str:
+    """Load config, resolve the active model, and print the startup banner once."""
+    try:
+        cfg = ensure_config()
+    except ConfigError as exc:
+        print_error(str(exc))
+        raise typer.Exit(code=1) from exc
+
+    resolved_model = _resolve_model(model_opt, cfg.model)
+    print_banner()
+    return resolved_model
+
+
+def _process_prompt(
+    prompt: str,
+    *,
+    model: str,
+    dry_run: bool,
+    yes: bool,
+    raw: bool,
+    explain: bool,
+) -> int:
+    """Process one prompt through proposal, safety gate, execution, and summary."""
+    env_ctx: Context = detect_context()
+
+    try:
+        suggestion = propose_command(prompt, env_ctx, model)
+    except LLMError as exc:
+        print_error(str(exc))
+        _maybe_echo_key_hint(model, env_ctx.shell)
+        return 1
+
+    if suggestion.command is None or not suggestion.command.strip():
+        print_clarification(suggestion.clarification or suggestion.explanation)
+        return 0
+
+    command = suggestion.command
+    verdict = _escalate_if_mutating(classify(command, env_ctx), suggestion.reads_only)
+    print_command_plan(suggestion, verdict, show_explain=explain)
+
+    if verdict.level == "blocked":
+        reasons = "; ".join(verdict.reasons) if verdict.reasons else "blocked by safety gate"
+        print_error(f"Refusing to run blocked command ({reasons}).")
+        return 2
+
+    if dry_run:
+        typer.echo("Dry-run: command not executed.")
+        return 0
+
+    if verdict.level == "caution" and not yes and not confirm_execution(command):
+        typer.echo("Cancelled; command not executed.")
+        return 3
+
+    result = run_command(command, shell=env_ctx.shell, cwd=env_ctx.cwd, stream=True)
+    if result.interrupted:
+        typer.echo("Command interrupted.", err=True)
+        return 3
+
+    if not raw:
+        try:
+            summary = summarize_output(prompt, result, model)
+        except LLMError as exc:
+            print_error(f"Could not summarize output: {exc}")
+        else:
+            print_answer(summary)
+
+    if result.timed_out or result.returncode != 0:
+        if result.timed_out:
+            print_error("Command timed out.")
+        return 4
+
+    return 0
+
+
 def _run_prompt_workflow(
     prompt: str,
     *,
@@ -91,71 +176,52 @@ def _run_prompt_workflow(
     explain: bool,
     model: str | None,
 ) -> None:
-    """Orchestrate config loading, LLM proposal, safety gating, execution, and summary."""
-    try:
-        cfg = ensure_config()
-    except ConfigError as exc:
-        print_error(str(exc))
-        raise typer.Exit(code=1) from exc
+    """Orchestrate one-shot config loading, model resolution, banner, and prompt execution."""
+    resolved_model = _start_session(model)
+    code = _process_prompt(
+        prompt,
+        model=resolved_model,
+        dry_run=dry_run,
+        yes=yes,
+        raw=raw,
+        explain=explain,
+    )
+    raise typer.Exit(code=code)
 
-    if model is not None:
-        resolved_model = model.strip()
-        if not resolved_model:
-            print_error("Model name must not be empty.")
-            raise typer.Exit(code=1)
-    else:
-        resolved_model = cfg.model
 
-    print_banner()
-    env_ctx: Context = detect_context()
+def _run_interactive_workflow(
+    *,
+    dry_run: bool,
+    yes: bool,
+    raw: bool,
+    explain: bool,
+    model: str | None,
+) -> None:
+    """Run an interactive prompt loop sharing session options across requests."""
+    resolved_model = _start_session(model)
+    typer.echo("Interactive mode: type 'exit' or 'quit' (or press Ctrl-D/Ctrl-C) to leave.")
 
-    try:
-        suggestion = propose_command(prompt, env_ctx, resolved_model)
-    except LLMError as exc:
-        print_error(str(exc))
-        _maybe_echo_key_hint(resolved_model, env_ctx.shell)
-        raise typer.Exit(code=1) from exc
-
-    if suggestion.command is None or not suggestion.command.strip():
-        print_clarification(suggestion.clarification or suggestion.explanation)
-        raise typer.Exit(code=0)
-
-    command = suggestion.command
-    verdict = _escalate_if_mutating(classify(command, env_ctx), suggestion.reads_only)
-    print_command_plan(suggestion, verdict, show_explain=explain)
-
-    if verdict.level == "blocked":
-        reasons = "; ".join(verdict.reasons) if verdict.reasons else "blocked by safety gate"
-        print_error(f"Refusing to run blocked command ({reasons}).")
-        raise typer.Exit(code=2)
-
-    if dry_run:
-        typer.echo("Dry-run: command not executed.")
-        raise typer.Exit(code=0)
-
-    if verdict.level == "caution" and not yes and not confirm_execution(command):
-        typer.echo("Cancelled; command not executed.")
-        raise typer.Exit(code=3)
-
-    result = run_command(command, shell=env_ctx.shell, cwd=env_ctx.cwd, stream=True)
-    if result.interrupted:
-        typer.echo("Command interrupted.", err=True)
-        raise typer.Exit(code=3)
-
-    if not raw:
+    while True:
         try:
-            summary = summarize_output(prompt, result, resolved_model)
-        except LLMError as exc:
-            print_error(f"Could not summarize output: {exc}")
-        else:
-            print_answer(summary)
+            raw_line = input("sensei> ")
+        except (EOFError, KeyboardInterrupt):
+            typer.echo()
+            break
 
-    if result.timed_out or result.returncode != 0:
-        if result.timed_out:
-            print_error("Command timed out.")
-        raise typer.Exit(code=4)
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.lower() in ("exit", "quit"):
+            break
 
-    raise typer.Exit(code=0)
+        _process_prompt(
+            line,
+            model=resolved_model,
+            dry_run=dry_run,
+            yes=yes,
+            raw=raw,
+            explain=explain,
+        )
 
 
 def _save_validated_model(value: str) -> None:
@@ -209,6 +275,12 @@ def main_callback(
         "-m",
         help="Override the configured provider/model for this request.",
     ),
+    interactive: bool = typer.Option(
+        False,
+        "--interactive",
+        "-i",
+        help="Start an interactive prompt loop (banner once, exit/quit to leave).",
+    ),
     version: bool = typer.Option(
         False,
         "--version",
@@ -222,7 +294,22 @@ def main_callback(
     if typer_ctx.invoked_subcommand is not None:
         return
 
-    prompt = " ".join(typer_ctx.args).strip()
+    prompt_words = typer_ctx.args
+    if interactive and prompt_words:
+        print_error("Use either a prompt or --interactive, not both.")
+        raise typer.Exit(code=1)
+
+    if interactive:
+        _run_interactive_workflow(
+            dry_run=dry_run,
+            yes=yes,
+            raw=raw,
+            explain=explain,
+            model=model,
+        )
+        return
+
+    prompt = " ".join(prompt_words).strip()
     if not prompt:
         print_error("Please provide a prompt or subcommand (run --help for usage).")
         raise typer.Exit(code=1)

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Interactive REPL mode (`--interactive` / `-i`) with a `sensei> ` prompt loop, single startup banner, shared session flags, per-request error/safety isolation, and clean exit via `exit`, `quit`, `Ctrl-D`, or `Ctrl-C`.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added
