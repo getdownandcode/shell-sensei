@@ -122,7 +122,7 @@ def test_propose_command_clarification_passthrough(monkeypatch: pytest.MonkeyPat
     suggestion = propose_command(
         "check what is on that port",
         _sample_ctx(),
-        "gemini/gemini-3.8-flash",
+        "gemini/gemini-3.5-flash-lite",
     )
     assert suggestion.command is None
     assert suggestion.clarification == "Which port number should I inspect?"
@@ -149,7 +149,7 @@ def test_propose_command_retries_once_on_invalid_json_then_succeeds(
         )
 
     monkeypatch.setattr(llm, "_call_model", fake_call)
-    suggestion = propose_command("list all files", _sample_ctx(), "gemini/gemini-3.8-flash")
+    suggestion = propose_command("list all files", _sample_ctx(), "gemini/gemini-3.5-flash-lite")
 
     assert suggestion.command == "ls -la"
     assert len(calls) == 2
@@ -181,7 +181,7 @@ def test_propose_command_retry_names_schema_validation_error(
         )
 
     monkeypatch.setattr(llm, "_call_model", fake_call)
-    suggestion = propose_command("list files", _sample_ctx(), "gemini/gemini-3.8-flash")
+    suggestion = propose_command("list files", _sample_ctx(), "gemini/gemini-3.5-flash-lite")
     assert suggestion.command == "ls"
     assert len(calls) == 2
     correction = calls[1][3]["content"]
@@ -201,7 +201,7 @@ def test_propose_command_raises_llm_error_after_second_invalid_response(
 
     monkeypatch.setattr(llm, "_call_model", fake_call)
     with pytest.raises(LLMError):
-        propose_command("list files", _sample_ctx(), "gemini/gemini-3.8-flash")
+        propose_command("list files", _sample_ctx(), "gemini/gemini-3.5-flash-lite")
 
     assert call_count == 2
 
@@ -218,7 +218,7 @@ def test_propose_command_does_not_retry_transport_or_auth_errors(
 
     monkeypatch.setattr(llm, "_call_model", fake_call)
     with pytest.raises(LLMError, match="API key"):
-        propose_command("list files", _sample_ctx(), "gemini/gemini-3.8-flash")
+        propose_command("list files", _sample_ctx(), "gemini/gemini-3.5-flash-lite")
 
     assert call_count == 1
 
@@ -233,12 +233,12 @@ def test_propose_command_does_not_retry_transport_or_auth_errors(
         ),
         (
             type("AuthenticationError", (Exception,), {})("auth failed 403"),
-            "gemini/gemini-3.8-flash",
+            "gemini/gemini-3.5-flash-lite",
             ["API key", "env", "config"],
         ),
         (
             RuntimeError("429 quota exceeded, rate limit reached"),
-            "gemini/gemini-3.8-flash",
+            "gemini/gemini-3.5-flash-lite",
             ["rate", "quota"],
         ),
         (
@@ -264,7 +264,7 @@ def test_friendly_error_message_known_categories(
 
 def test_friendly_error_message_generic_truncates_long_exception() -> None:
     long_exc = RuntimeError("Z" * 350)
-    msg = _friendly_error_message(long_exc, "gemini/gemini-3.8-flash")
+    msg = _friendly_error_message(long_exc, "gemini/gemini-3.5-flash-lite")
     assert msg.startswith("LLM request failed: ")
     detail = msg.removeprefix("LLM request failed: ")
     assert len(detail) <= 200
@@ -310,7 +310,7 @@ def test_call_model_raises_llm_error_when_litellm_missing(
 ) -> None:
     monkeypatch.setitem(sys.modules, "litellm", None)
     with pytest.raises(LLMError):
-        _call_model("gemini/gemini-3.8-flash", [{"role": "user", "content": "hi"}])
+        _call_model("gemini/gemini-3.5-flash-lite", [{"role": "user", "content": "hi"}])
 
 
 def test_summarize_output_returns_stripped_text(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -327,7 +327,7 @@ def test_summarize_output_returns_stripped_text(monkeypatch: pytest.MonkeyPatch)
         stderr="",
         combined_output="a.py\nb.py\nc.py\n",
     )
-    summary = summarize_output("count python files", res, "gemini/gemini-3.8-flash")
+    summary = summarize_output("count python files", res, "gemini/gemini-3.5-flash-lite")
 
     assert summary == "There are 3 Python files in src/."
     assert len(captured) == 1
@@ -347,9 +347,9 @@ def test_ping_model_calls_model_and_propagates_llm_error(monkeypatch: pytest.Mon
         return "ok"
 
     monkeypatch.setattr(llm, "_call_model", fake_ok)
-    ping_model("gemini/gemini-3.8-flash")
+    ping_model("gemini/gemini-3.5-flash-lite")
     assert len(captured) == 1
-    assert captured[0][0] == "gemini/gemini-3.8-flash"
+    assert captured[0][0] == "gemini/gemini-3.5-flash-lite"
     assert "Reply with: ok" in captured[0][1][0]["content"]
 
     def fake_fail(model: str, messages: list[dict[str, str]]) -> str:
@@ -357,4 +357,4 @@ def test_ping_model_calls_model_and_propagates_llm_error(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(llm, "_call_model", fake_fail)
     with pytest.raises(LLMError, match="bad key"):
-        ping_model("gemini/gemini-3.8-flash")
+        ping_model("gemini/gemini-3.5-flash-lite")

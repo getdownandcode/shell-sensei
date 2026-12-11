@@ -38,7 +38,7 @@ def _mock_context(monkeypatch: pytest.MonkeyPatch, tools: list[str] | None = Non
 @pytest.mark.parametrize(
     ("model", "expected"),
     [
-        ("gemini/gemini-3.8-flash", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+        ("gemini/gemini-3.5-flash-lite", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
         ("google/gemini-2.5-flash", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
         ("openai/gpt-4o-mini", ("OPENAI_API_KEY",)),
         ("OpenAI/gpt-4o", ("OPENAI_API_KEY",)),
@@ -97,7 +97,7 @@ def test_run_doctor_missing_key_errors_and_skips_ping(
     _mock_context(monkeypatch, tools=[])
 
     cfg_path = tmp_path / "config.toml"
-    save_config(AppConfig(model="gemini/gemini-3.8-flash"), cfg_path)
+    save_config(AppConfig(model="gemini/gemini-3.5-flash-lite"), cfg_path)
 
     ping_called = False
 

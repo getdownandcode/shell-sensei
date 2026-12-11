@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-DEFAULT_MODEL = "gemini/gemini-3.8-flash"
+DEFAULT_MODEL = "gemini/gemini-3.5-flash-lite"
 
 
 class Context(BaseModel):

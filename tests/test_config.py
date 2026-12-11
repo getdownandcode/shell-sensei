@@ -26,7 +26,7 @@ def test_load_config_missing_file_returns_default(tmp_path: Path) -> None:
     missing = tmp_path / "missing" / "config.toml"
     cfg = load_config(missing)
     assert cfg == AppConfig(model=DEFAULT_MODEL)
-    assert cfg.model == "gemini/gemini-3.8-flash"
+    assert cfg.model == "gemini/gemini-3.5-flash-lite"
 
 
 def test_save_and_load_roundtrip_custom_model(tmp_path: Path) -> None:
