@@ -11,11 +11,22 @@ uv run mypy src tests         # strict type check
 uv run pytest                 # unit tests (no API key required)
 ```
 
+## Trying the CLI Locally
+
+API keys come strictly from your shell environment (never `config.toml`). For example, export `GEMINI_API_KEY` (or another provider's key) in your shell, then run:
+
+```bash
+uv run sensei config --show
+uv run sensei config --model <provider/model>
+uv run sensei doctor
+uv run sensei --dry-run "show disk usage by folder"
+```
+
 ## CLI Contract
 
 - Entry points: `shell-sensei` and `sensei`
 - Subcommands: `doctor`, `config`
-- Flags: `--dry-run` / `-n`, `--yes` / `-y`, `--raw`, `--explain`, `--model`, `--version`
+- Flags: `--dry-run` / `-n`, `--yes` / `-y`, `--raw`, `--explain`, `--model` / `-m`, `--version` / `-V`
 - Exit codes:
   - `0` success
   - `1` error (config/LLM/input failure)
@@ -31,4 +42,13 @@ uv run pytest                 # unit tests (no API key required)
 
 ## Manual Evaluation
 
-`tests/eval/run_eval.py --model <provider/model>` runs `tests/eval/prompts.yaml` against a live provider to measure command accuracy and latency (never run in CI).
+Run the live evaluation suite against a configured provider (never run in CI):
+
+```bash
+uv run python tests/eval/run_eval.py --model <provider/model>
+```
+
+- `tests/eval/prompts.yaml` stores JSON-compatible YAML parsed with Python's standard-library `json` module (no extra dependency required).
+- Scoring checks expected command substring matches and deterministic `safety.classify` verdicts (`safe` / `caution` / `blocked`).
+- Proposed commands are never executed by the harness.
+- Results print to stdout, and `--json-out <path>` optionally writes a machine-readable JSON report.
