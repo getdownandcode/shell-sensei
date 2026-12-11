@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+DEFAULT_MODEL = "gemini/gemini-3.8-flash"
 
 
 class Context(BaseModel):
@@ -43,3 +45,17 @@ class ExecutionResult(BaseModel):
     timed_out: bool = False
     interrupted: bool = False
     truncated: bool = False
+
+
+class AppConfig(BaseModel):
+    """Non-secret configuration persisted to TOML; API keys stay in environment variables."""
+
+    model: str = Field(default=DEFAULT_MODEL, min_length=1)
+
+    @field_validator("model")
+    @classmethod
+    def _validate_non_blank_model(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("model must not be empty")
+        return stripped

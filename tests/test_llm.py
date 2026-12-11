@@ -1,0 +1,359 @@
+"""Tests for lazy litellm integration, JSON suggestion parsing, retry, and error mapping."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from shell_sensei import llm
+from shell_sensei.llm import (
+    LLMError,
+    _call_model,
+    _friendly_error_message,
+    _parse_suggestion,
+    ping_model,
+    propose_command,
+    summarize_output,
+)
+from shell_sensei.models import CommandSuggestion, Context, ExecutionResult
+
+
+def _sample_ctx() -> Context:
+    return Context(os="macOS", shell="zsh", cwd="/Users/dev/project", tools=["git", "rg"])
+
+
+def test_importing_llm_does_not_import_litellm() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, shell_sensei.llm; assert 'litellm' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_parse_suggestion_valid_and_code_fenced() -> None:
+    payload = {
+        "command": "git status -s",
+        "explanation": "Show concise git working tree status.",
+        "reads_only": True,
+        "clarification": None,
+        "flag_breakdown": ["-s: short format"],
+    }
+    expected = CommandSuggestion(
+        command="git status -s",
+        explanation="Show concise git working tree status.",
+        reads_only=True,
+        clarification=None,
+        flag_breakdown=["-s: short format"],
+    )
+    plain = _parse_suggestion(json.dumps(payload))
+    assert plain == expected
+
+    fenced = f"```json\n{json.dumps(payload)}\n```"
+    assert _parse_suggestion(fenced) == plain
+
+    plain_fenced = f"```\n{json.dumps(payload)}\n```"
+    assert _parse_suggestion(plain_fenced) == plain
+
+
+def test_parse_suggestion_rejects_bad_json_and_bad_schema() -> None:
+    with pytest.raises(ValueError):
+        _parse_suggestion("not json at all")
+
+    with pytest.raises(ValueError):
+        _parse_suggestion(json.dumps({"command": "ls"}))
+
+
+def test_propose_command_valid_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorded: list[tuple[str, list[dict[str, str]]]] = []
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        recorded.append((model, messages))
+        return json.dumps(
+            {
+                "command": "rg TODO src/",
+                "explanation": "Search for TODO comments in src/.",
+                "reads_only": True,
+                "clarification": None,
+                "flag_breakdown": ["TODO: pattern", "src/: directory"],
+            }
+        )
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    ctx = _sample_ctx()
+    suggestion = propose_command("find todos in src", ctx, "openai/gpt-4o-mini")
+
+    assert suggestion.command == "rg TODO src/"
+    assert suggestion.reads_only is True
+    assert len(recorded) == 1
+    model_used, msgs = recorded[0]
+    assert model_used == "openai/gpt-4o-mini"
+    assert msgs[0]["role"] == "system"
+    assert msgs[1]["role"] == "user"
+    assert "find todos in src" in msgs[1]["content"]
+    assert "macOS" in msgs[1]["content"]
+    assert '"git"' in msgs[1]["content"]
+
+
+def test_propose_command_clarification_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        llm,
+        "_call_model",
+        lambda model, messages: json.dumps(
+            {
+                "command": None,
+                "explanation": "Need to know which port to check.",
+                "reads_only": True,
+                "clarification": "Which port number should I inspect?",
+                "flag_breakdown": None,
+            }
+        ),
+    )
+    suggestion = propose_command(
+        "check what is on that port",
+        _sample_ctx(),
+        "gemini/gemini-3.8-flash",
+    )
+    assert suggestion.command is None
+    assert suggestion.clarification == "Which port number should I inspect?"
+
+
+def test_propose_command_retries_once_on_invalid_json_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[dict[str, str]]] = []
+    oversized_bad = "X" * 5000
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        calls.append(messages)
+        if len(calls) == 1:
+            return oversized_bad
+        return json.dumps(
+            {
+                "command": "ls -la",
+                "explanation": "List files including hidden ones.",
+                "reads_only": True,
+                "clarification": None,
+                "flag_breakdown": ["-la: long listing including hidden files"],
+            }
+        )
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    suggestion = propose_command("list all files", _sample_ctx(), "gemini/gemini-3.8-flash")
+
+    assert suggestion.command == "ls -la"
+    assert len(calls) == 2
+    retry_msgs = calls[1]
+    assert len(retry_msgs) == 4
+    assert retry_msgs[2]["role"] == "assistant"
+    assert len(retry_msgs[2]["content"]) == 4000
+    assert retry_msgs[3]["role"] == "user"
+    assert "JSON" in retry_msgs[3]["content"]
+
+
+def test_propose_command_retry_names_schema_validation_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[dict[str, str]]] = []
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        calls.append(messages)
+        if len(calls) == 1:
+            return json.dumps({"command": "ls"})
+        return json.dumps(
+            {
+                "command": "ls",
+                "explanation": "List files.",
+                "reads_only": True,
+                "clarification": None,
+                "flag_breakdown": None,
+            }
+        )
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    suggestion = propose_command("list files", _sample_ctx(), "gemini/gemini-3.8-flash")
+    assert suggestion.command == "ls"
+    assert len(calls) == 2
+    correction = calls[1][3]["content"]
+    assert "ValidationError" in correction
+    assert "explanation" in correction
+
+
+def test_propose_command_raises_llm_error_after_second_invalid_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call_count = 0
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        nonlocal call_count
+        call_count += 1
+        return "definitely not valid json"
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    with pytest.raises(LLMError):
+        propose_command("list files", _sample_ctx(), "gemini/gemini-3.8-flash")
+
+    assert call_count == 2
+
+
+def test_propose_command_does_not_retry_transport_or_auth_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call_count = 0
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        nonlocal call_count
+        call_count += 1
+        raise LLMError("Missing or invalid API key")
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    with pytest.raises(LLMError, match="API key"):
+        propose_command("list files", _sample_ctx(), "gemini/gemini-3.8-flash")
+
+    assert call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("exc", "model", "expected_substrings"),
+    [
+        (
+            RuntimeError("401 Unauthorized: invalid api key"),
+            "openai/gpt-4o-mini",
+            ["API key", "GEMINI_API_KEY", "OPENAI_API_KEY", "config"],
+        ),
+        (
+            type("AuthenticationError", (Exception,), {})("auth failed 403"),
+            "gemini/gemini-3.8-flash",
+            ["API key", "env", "config"],
+        ),
+        (
+            RuntimeError("429 quota exceeded, rate limit reached"),
+            "gemini/gemini-3.8-flash",
+            ["rate", "quota"],
+        ),
+        (
+            TimeoutError("Request timed out after 30s"),
+            "anthropic/claude-3-5-sonnet",
+            ["timed out"],
+        ),
+        (
+            RuntimeError("Model foo/bar not found (404)"),
+            "foo/bar",
+            ["foo/bar", "not found"],
+        ),
+    ],
+)
+def test_friendly_error_message_known_categories(
+    exc: Exception, model: str, expected_substrings: list[str]
+) -> None:
+    msg = _friendly_error_message(exc, model)
+    lowered = msg.lower()
+    for part in expected_substrings:
+        assert part.lower() in lowered
+
+
+def test_friendly_error_message_generic_truncates_long_exception() -> None:
+    long_exc = RuntimeError("Z" * 350)
+    msg = _friendly_error_message(long_exc, "gemini/gemini-3.8-flash")
+    assert msg.startswith("LLM request failed: ")
+    detail = msg.removeprefix("LLM request failed: ")
+    assert len(detail) <= 200
+
+
+def test_call_model_handles_object_dict_empty_and_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_kwargs: dict[str, Any] = {}
+
+    def fake_completion_obj(**kwargs: Any) -> Any:
+        captured_kwargs.update(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="  ok response \n"))]
+        )
+
+    fake_litellm = SimpleNamespace(completion=fake_completion_obj)
+    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+
+    result = _call_model("openai/gpt-4o-mini", [{"role": "user", "content": "hi"}])
+    assert result == "ok response"
+    assert captured_kwargs["temperature"] == 0
+    assert captured_kwargs["model"] == "openai/gpt-4o-mini"
+
+    fake_litellm.completion = lambda **kw: {"choices": [{"message": {"content": "  dict ok  "}}]}
+    assert _call_model("openai/gpt-4o-mini", [{"role": "user", "content": "hi"}]) == "dict ok"
+
+    fake_litellm.completion = lambda **kw: {"choices": [{"message": {"content": "   "}}]}
+    with pytest.raises(LLMError):
+        _call_model("openai/gpt-4o-mini", [{"role": "user", "content": "hi"}])
+
+    def raise_rate(**kw: Any) -> Any:
+        raise RuntimeError("429 rate limit")
+
+    fake_litellm.completion = raise_rate
+    with pytest.raises(LLMError, match="rate"):
+        _call_model("openai/gpt-4o-mini", [{"role": "user", "content": "hi"}])
+
+
+def test_call_model_raises_llm_error_when_litellm_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "litellm", None)
+    with pytest.raises(LLMError):
+        _call_model("gemini/gemini-3.8-flash", [{"role": "user", "content": "hi"}])
+
+
+def test_summarize_output_returns_stripped_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[list[dict[str, str]]] = []
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        captured.append(messages)
+        return "  There are 3 Python files in src/. \n"
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    res = ExecutionResult(
+        returncode=0,
+        stdout="a.py\nb.py\nc.py\n",
+        stderr="",
+        combined_output="a.py\nb.py\nc.py\n",
+    )
+    summary = summarize_output("count python files", res, "gemini/gemini-3.8-flash")
+
+    assert summary == "There are 3 Python files in src/."
+    assert len(captured) == 1
+    sys_msg = captured[0][0]["content"].lower()
+    user_msg = captured[0][1]["content"]
+    assert "untrusted" in sys_msg
+    assert "count python files" in user_msg
+    assert "a.py" in user_msg
+    assert "0" in user_msg
+
+
+def test_ping_model_calls_model_and_propagates_llm_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[tuple[str, list[dict[str, str]]]] = []
+
+    def fake_ok(model: str, messages: list[dict[str, str]]) -> str:
+        captured.append((model, messages))
+        return "ok"
+
+    monkeypatch.setattr(llm, "_call_model", fake_ok)
+    ping_model("gemini/gemini-3.8-flash")
+    assert len(captured) == 1
+    assert captured[0][0] == "gemini/gemini-3.8-flash"
+    assert "Reply with: ok" in captured[0][1][0]["content"]
+
+    def fake_fail(model: str, messages: list[dict[str, str]]) -> str:
+        raise LLMError("bad key")
+
+    monkeypatch.setattr(llm, "_call_model", fake_fail)
+    with pytest.raises(LLMError, match="bad key"):
+        ping_model("gemini/gemini-3.8-flash")
