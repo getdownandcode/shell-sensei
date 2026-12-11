@@ -288,6 +288,7 @@ def test_call_model_handles_object_dict_empty_and_exception(
     assert result == "ok response"
     assert captured_kwargs["temperature"] == 0
     assert captured_kwargs["model"] == "openai/gpt-4o-mini"
+    assert fake_litellm.drop_params is True
 
     fake_litellm.completion = lambda **kw: {"choices": [{"message": {"content": "  dict ok  "}}]}
     assert _call_model("openai/gpt-4o-mini", [{"role": "user", "content": "hi"}]) == "dict ok"

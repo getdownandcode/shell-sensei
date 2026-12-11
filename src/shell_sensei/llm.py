@@ -89,6 +89,9 @@ def _call_model(model: str, messages: list[dict[str, str]]) -> str:
     except Exception as exc:
         raise LLMError(_friendly_error_message(exc, model)) from exc
 
+    # Some providers (e.g. Gemini) reject unsupported params like temperature; drop per-provider.
+    litellm.drop_params = True
+
     try:
         response = litellm.completion(model=model, messages=messages, temperature=0)
     except Exception as exc:
