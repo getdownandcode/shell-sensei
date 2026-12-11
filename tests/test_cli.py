@@ -1,20 +1,748 @@
-"""Tests for the CLI entry point."""
+"""Tests for the CLI entry point and workflow orchestration."""
 
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
 from typer.testing import CliRunner
 
-from shell_sensei import __version__
-from shell_sensei.cli import app
+from shell_sensei import __version__, cli
+from shell_sensei.config import ConfigError
+from shell_sensei.doctor import API_KEY_ENVS, CheckResult, DoctorReport
+from shell_sensei.llm import LLMError
+from shell_sensei.models import AppConfig, CommandSuggestion, Context, ExecutionResult
 
 runner = CliRunner()
 
 
+@pytest.fixture(autouse=True)
+def _clear_api_key_envs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep all CLI tests isolated from real env API keys and real user config files."""
+    for env_names in API_KEY_ENVS.values():
+        for env_name in env_names:
+            monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.setattr(cli, "config_path", lambda: tmp_path / "isolated-config.toml")
+
+
+def _sample_ctx(shell: str = "zsh") -> Context:
+    return Context(os="macOS", shell=shell, cwd="/Users/dev/project", tools=["git", "ls"])
+
+
+def _patch_basic_env(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    model: str = "gemini/gemini-3.5-flash-lite",
+    shell: str = "zsh",
+) -> None:
+    monkeypatch.setattr(cli, "ensure_config", lambda: AppConfig(model=model))
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell=shell))
+
+
 def test_version_flag() -> None:
-    result = runner.invoke(app, ["--version"])
+    result = runner.invoke(cli.app, ["--version"])
     assert result.exit_code == 0
     assert f"shell-sensei {__version__}" in result.stdout
 
 
 def test_help_flag() -> None:
-    result = runner.invoke(app, ["--help"])
+    result = runner.invoke(cli.app, ["--help"])
     assert result.exit_code == 0
     assert "shell-sensei" in result.stdout
+
+
+def test_no_args_shows_help() -> None:
+    result = runner.invoke(cli.app, [])
+    assert "Usage:" in result.output
+    assert "doctor" in result.output
+    assert "config" in result.output
+
+
+def test_flags_without_prompt_exits_one() -> None:
+    result = runner.invoke(cli.app, ["--dry-run"])
+    assert result.exit_code == 1
+    assert "prompt" in result.output.lower()
+
+
+def test_safe_flow_runs_and_summarizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch, model="openai/gpt-4o-mini")
+    propose_calls: list[tuple[str, Context, str]] = []
+    run_calls: list[tuple[str, str, str | None, bool]] = []
+    summarize_calls: list[tuple[str, ExecutionResult, str]] = []
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        propose_calls.append((prompt, ctx, model))
+        return CommandSuggestion(
+            command="ls",
+            explanation="List directory contents.",
+            reads_only=True,
+            flag_breakdown=None,
+        )
+
+    def fake_run(
+        command: str,
+        shell: str = "bash",
+        cwd: str | None = None,
+        stream: bool = True,
+    ) -> ExecutionResult:
+        run_calls.append((command, shell, cwd, stream))
+        return ExecutionResult(
+            returncode=0,
+            stdout="a.txt\n",
+            stderr="",
+            combined_output="a.txt\n",
+        )
+
+    def fake_summarize(prompt: str, result: ExecutionResult, model: str) -> str:
+        summarize_calls.append((prompt, result, model))
+        return "summary text"
+
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(cli, "run_command", fake_run)
+    monkeypatch.setattr(cli, "summarize_output", fake_summarize)
+
+    result = runner.invoke(cli.app, ["list", "files"])
+    assert result.exit_code == 0
+    assert propose_calls[0][0] == "list files"
+    assert propose_calls[0][2] == "openai/gpt-4o-mini"
+    assert len(run_calls) == 1
+    assert run_calls[0] == ("ls", "zsh", "/Users/dev/project", True)
+    assert len(summarize_calls) == 1
+    assert summarize_calls[0][2] == "openai/gpt-4o-mini"
+    assert "summary text" in result.output
+    assert "safe" in result.output
+
+
+def test_model_override_passed_to_propose_and_summarize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch, model="gemini/gemini-3.5-flash-lite")
+    seen_models: list[str] = []
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        seen_models.append(model)
+        return CommandSuggestion(
+            command="pwd",
+            explanation="Print working directory.",
+            reads_only=True,
+        )
+
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(
+            returncode=0,
+            stdout="/tmp\n",
+            stderr="",
+            combined_output="/tmp\n",
+        ),
+    )
+
+    def fake_summarize(prompt: str, res: ExecutionResult, model: str) -> str:
+        seen_models.append(model)
+        return "In /tmp."
+
+    monkeypatch.setattr(cli, "summarize_output", fake_summarize)
+
+    result = runner.invoke(cli.app, ["--model", "anthropic/claude-3-5-sonnet", "where", "am", "i"])
+    assert result.exit_code == 0
+    assert seen_models == ["anthropic/claude-3-5-sonnet", "anthropic/claude-3-5-sonnet"]
+
+
+def test_ensure_config_error_exits_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_config() -> AppConfig:
+        raise ConfigError("Broken TOML")
+
+    monkeypatch.setattr(cli, "ensure_config", fail_config)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: pytest.fail("propose_command should not run on config error"),
+    )
+
+    result = runner.invoke(cli.app, ["list", "files"])
+    assert result.exit_code == 1
+    assert "Broken TOML" in result.output
+
+
+def test_clarification_returns_zero_without_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command=None,
+            explanation="Ambiguous request.",
+            reads_only=True,
+            clarification="Which directory should I search?",
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: pytest.fail("run_command must not be called for clarification"),
+    )
+
+    result = runner.invoke(cli.app, ["find", "it"])
+    assert result.exit_code == 0
+    assert "Which directory should I search?" in result.output
+
+
+def test_blocked_command_refused_even_with_yes_and_dry_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command="rm -rf /",
+            explanation="Delete everything.",
+            reads_only=False,
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: pytest.fail("blocked command must never execute"),
+    )
+
+    for flags in (["--yes"], ["--dry-run"], ["--yes", "--dry-run"]):
+        result = runner.invoke(cli.app, [*flags, "wipe", "disk"])
+        assert result.exit_code == 2
+        assert "blocked" in result.output.lower()
+
+
+def test_caution_decline_and_accept_and_yes_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command="rm old.log",
+            explanation="Remove old.log.",
+            reads_only=False,
+        ),
+    )
+    run_calls: list[str] = []
+
+    def fake_run(command: str, **kwargs: object) -> ExecutionResult:
+        run_calls.append(command)
+        return ExecutionResult(returncode=0, stdout="", stderr="", combined_output="")
+
+    monkeypatch.setattr(cli, "run_command", fake_run)
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "Removed old.log.")
+
+    monkeypatch.setattr(cli, "confirm_execution", lambda cmd: False)
+    declined = runner.invoke(cli.app, ["delete", "old", "log"])
+    assert declined.exit_code == 3
+    assert run_calls == []
+
+    monkeypatch.setattr(cli, "confirm_execution", lambda cmd: True)
+    accepted = runner.invoke(cli.app, ["delete", "old", "log"])
+    assert accepted.exit_code == 0
+    assert run_calls == ["rm old.log"]
+
+    monkeypatch.setattr(
+        cli,
+        "confirm_execution",
+        lambda cmd: pytest.fail("confirm_execution must not be called with --yes"),
+    )
+    forced = runner.invoke(cli.app, ["--yes", "delete", "old", "log"])
+    assert forced.exit_code == 0
+    assert run_calls == ["rm old.log", "rm old.log"]
+
+
+def test_reads_only_false_escalates_safe_command_to_caution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command="ls",
+            explanation="Side effect reported by model.",
+            reads_only=False,
+        ),
+    )
+    confirm_seen: list[str] = []
+
+    def decline(cmd: str) -> bool:
+        confirm_seen.append(cmd)
+        return False
+
+    monkeypatch.setattr(cli, "confirm_execution", decline)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: pytest.fail("escalated command declined must not execute"),
+    )
+
+    result = runner.invoke(cli.app, ["list", "files"])
+    assert result.exit_code == 3
+    assert confirm_seen == ["ls"]
+    assert "caution" in result.output.lower()
+    assert "reads_only=False" in result.output
+
+
+@pytest.mark.parametrize(
+    ("command", "reads_only"),
+    [
+        ("ls", True),
+        ("rm old.log", False),
+    ],
+)
+def test_dry_run_skips_confirm_and_execution_for_safe_and_caution(
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    reads_only: bool,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command=command,
+            explanation="Dry run test.",
+            reads_only=reads_only,
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "confirm_execution",
+        lambda cmd: pytest.fail("confirm_execution must not run on --dry-run"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: pytest.fail("run_command must not run on --dry-run"),
+    )
+
+    result = runner.invoke(cli.app, ["--dry-run", "test", "command"])
+    assert result.exit_code == 0
+    assert "dry-run" in result.output.lower()
+
+
+def test_raw_flag_skips_summarize_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command="ls",
+            explanation="List files.",
+            reads_only=True,
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(
+            returncode=0,
+            stdout="a.txt\n",
+            stderr="",
+            combined_output="a.txt\n",
+        ),
+    )
+
+    def fail_summarize(*args: object, **kwargs: object) -> str:
+        raise AssertionError("summarize_output must not be called when --raw is passed")
+
+    monkeypatch.setattr(cli, "summarize_output", fail_summarize)
+
+    result = runner.invoke(cli.app, ["--raw", "list", "files"])
+    assert result.exit_code == 0
+
+
+def test_explain_flag_controls_flag_breakdown_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command="ls -lh",
+            explanation="List files with sizes.",
+            reads_only=True,
+            flag_breakdown=["-lh: long format with human-readable sizes"],
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "Done.")
+
+    without_explain = runner.invoke(cli.app, ["list", "files"])
+    assert without_explain.exit_code == 0
+    assert "-lh: long format with human-readable sizes" not in without_explain.output
+
+    with_explain = runner.invoke(cli.app, ["--explain", "list", "files"])
+    assert with_explain.exit_code == 0
+    assert "-lh: long format with human-readable sizes" in with_explain.output
+
+
+def test_propose_llm_error_without_key_shows_export_template(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch, model="openai/gpt-4o-mini", shell="zsh")
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: (_ for _ in ()).throw(LLMError("Missing or invalid API key.")),
+    )
+
+    result = runner.invoke(cli.app, ["list", "files"])
+    assert result.exit_code == 1
+    assert "Missing or invalid API key." in result.output
+    assert "OPENAI_API_KEY" in result.output
+    assert "YOUR_KEY_HERE" in result.output
+
+
+def test_propose_llm_error_with_key_set_never_echoes_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinel = "sk-sentinel-secret-do-not-echo-999"
+    monkeypatch.setenv("OPENAI_API_KEY", sentinel)
+    _patch_basic_env(monkeypatch, model="openai/gpt-4o-mini", shell="zsh")
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: (_ for _ in ()).throw(LLMError("Rate limited.")),
+    )
+
+    result = runner.invoke(cli.app, ["list", "files"])
+    assert result.exit_code == 1
+    assert "Rate limited." in result.output
+    assert "YOUR_KEY_HERE" not in result.output
+    assert sentinel not in result.output
+
+
+def test_command_failure_returns_exit_four(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command="ls missing",
+            explanation="List missing file.",
+            reads_only=True,
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(
+            returncode=1,
+            stdout="",
+            stderr="No such file\n",
+            combined_output="No such file\n",
+        ),
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "File not found.")
+
+    result = runner.invoke(cli.app, ["list", "missing"])
+    assert result.exit_code == 4
+    assert "File not found." in result.output
+
+
+def test_command_interrupted_returns_exit_three(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command="ls",
+            explanation="List.",
+            reads_only=True,
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(
+            returncode=130,
+            stdout="",
+            stderr="",
+            combined_output="",
+            interrupted=True,
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "summarize_output",
+        lambda *a, **kw: pytest.fail("summarize_output should not run when interrupted"),
+    )
+
+    result = runner.invoke(cli.app, ["list", "files"])
+    assert result.exit_code == 3
+
+
+def test_summarize_llm_error_warns_and_preserves_command_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command="ls",
+            explanation="List.",
+            reads_only=True,
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(
+            returncode=0,
+            stdout="UNIQUE_STREAMED_MARKER\n",
+            stderr="",
+            combined_output="UNIQUE_STREAMED_MARKER\n",
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "summarize_output",
+        lambda *a, **kw: (_ for _ in ()).throw(LLMError("timeout")),
+    )
+
+    result = runner.invoke(cli.app, ["list", "files"])
+    assert result.exit_code == 0
+    assert "Could not summarize output:" in result.output
+    assert "UNIQUE_STREAMED_MARKER" not in result.output
+
+
+def test_doctor_subcommand_ok_and_error_with_hint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    sentinel = "gsk_sentinel_secret_value_12345"
+    monkeypatch.setenv("GROQ_API_KEY", sentinel)
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+
+    ok_report = DoctorReport(
+        config=AppConfig(model="groq/llama-3.3-70b"),
+        config_path=tmp_path / "config.toml",
+        checks=(
+            CheckResult(name="config", status="ok", detail="model=groq/llama-3.3-70b"),
+            CheckResult(name="api_key", status="ok", detail="GROQ_API_KEY is set"),
+            CheckResult(name="model", status="ok", detail="groq/llama-3.3-70b responded"),
+            CheckResult(name="environment", status="ok", detail="macOS · zsh"),
+        ),
+    )
+    monkeypatch.setattr(cli, "run_doctor", lambda: ok_report)
+
+    ok_res = runner.invoke(cli.app, ["doctor"])
+    assert ok_res.exit_code == 0
+    assert "doctor: ok" in ok_res.output
+    assert "YOUR_KEY_HERE" not in ok_res.output
+    assert sentinel not in ok_res.output
+
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    err_report = DoctorReport(
+        config=AppConfig(model="gemini/gemini-3.5-flash-lite"),
+        config_path=tmp_path / "config.toml",
+        checks=(
+            CheckResult(name="config", status="ok", detail="model=gemini/gemini-3.5-flash-lite"),
+            CheckResult(name="api_key", status="error", detail="No API key env var set"),
+            CheckResult(name="model", status="warn", detail="skipped: no API key env var found"),
+            CheckResult(name="environment", status="ok", detail="macOS · zsh"),
+        ),
+    )
+    monkeypatch.setattr(cli, "run_doctor", lambda: err_report)
+
+    err_res = runner.invoke(cli.app, ["doctor"])
+    assert err_res.exit_code == 1
+    assert "export GEMINI_API_KEY='YOUR_KEY_HERE'" in err_res.output
+
+
+def test_config_show_prints_path_model_hint_and_doctor_and_hides_secret(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    sentinel = "sk-openai-sentinel-do-not-print"
+    monkeypatch.setenv("OPENAI_API_KEY", sentinel)
+    fake_path = tmp_path / "custom" / "config.toml"
+
+    monkeypatch.setattr(cli, "load_config", lambda: AppConfig(model="openai/gpt-4o-mini"))
+    monkeypatch.setattr(cli, "config_path", lambda: fake_path)
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+
+    result = runner.invoke(cli.app, ["config", "--show"])
+    assert result.exit_code == 0
+    assert "openai/gpt-4o-mini" in result.output
+    assert str(fake_path) in result.output
+    assert "export OPENAI_API_KEY='YOUR_KEY_HERE'" in result.output
+    assert "sensei doctor" in result.output
+    assert sentinel not in result.output
+
+
+def test_config_model_flag_validates_and_saves(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    saved: list[AppConfig] = []
+    fake_path = tmp_path / "config.toml"
+
+    monkeypatch.setattr(cli, "load_config", lambda: AppConfig(model="gemini/gemini-3.5-flash-lite"))
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="bash"))
+    monkeypatch.setattr(cli, "config_path", lambda: fake_path)
+
+    def fake_save(cfg: AppConfig) -> Path:
+        saved.append(cfg)
+        return fake_path
+
+    monkeypatch.setattr(cli, "save_config", fake_save)
+
+    ok_res = runner.invoke(cli.app, ["config", "--model", "anthropic/claude-test"])
+    assert ok_res.exit_code == 0
+    assert len(saved) == 1
+    assert saved[0].model == "anthropic/claude-test"
+    assert "export ANTHROPIC_API_KEY='YOUR_KEY_HERE'" in ok_res.output
+    assert "sensei doctor" in ok_res.output
+
+    bad_res = runner.invoke(cli.app, ["config", "--model", ""])
+    assert bad_res.exit_code == 1
+    assert len(saved) == 1
+
+    blank_res = runner.invoke(cli.app, ["config", "--model", "   "])
+    assert blank_res.exit_code == 1
+    assert len(saved) == 1
+
+
+def test_config_interactive_prompts_validates_and_saves(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    saved: list[AppConfig] = []
+    fake_path = tmp_path / "config.toml"
+
+    monkeypatch.setattr(cli, "load_config", lambda: AppConfig(model="openai/gpt-4o-mini"))
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+    monkeypatch.setattr(cli, "config_path", lambda: fake_path)
+
+    def fake_save(cfg: AppConfig) -> Path:
+        saved.append(cfg)
+        return fake_path
+
+    monkeypatch.setattr(cli, "save_config", fake_save)
+
+    result = runner.invoke(cli.app, ["config"], input="gemini/gemini-3.5-flash-lite\n")
+    assert result.exit_code == 0
+    assert len(saved) == 1
+    assert saved[0].model == "gemini/gemini-3.5-flash-lite"
+    assert "export GEMINI_API_KEY='YOUR_KEY_HERE'" in result.output
+    assert "sensei doctor" in result.output
+
+
+def test_command_timed_out_returns_exit_four(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command="find .",
+            explanation="Find files.",
+            reads_only=True,
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(
+            returncode=124,
+            stdout="",
+            stderr="",
+            combined_output="",
+            timed_out=True,
+        ),
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "Command timed out.")
+
+    result = runner.invoke(cli.app, ["find", "everything"])
+    assert result.exit_code == 4
+
+
+def test_multiword_prompt_preserves_embedded_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    seen_prompts: list[str] = []
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        seen_prompts.append(prompt)
+        return CommandSuggestion(command="ls", explanation="List.", reads_only=True)
+
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "Done.")
+
+    result = runner.invoke(cli.app, ["find", "files", "-name", "*.py"])
+    assert result.exit_code == 0
+    assert seen_prompts == ["find files -name *.py"]
+
+
+def test_config_show_error_and_doctor_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    def fail_load() -> AppConfig:
+        raise ConfigError("Corrupt config")
+
+    monkeypatch.setattr(cli, "load_config", fail_load)
+    err_show = runner.invoke(cli.app, ["config", "--show"])
+    assert err_show.exit_code == 1
+    assert "Corrupt config" in err_show.output
+
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+    bad_cfg_report = DoctorReport(
+        config=None,
+        config_path=tmp_path / "config.toml",
+        checks=(
+            CheckResult(name="config", status="error", detail="bad toml"),
+            CheckResult(name="api_key", status="warn", detail="skipped"),
+            CheckResult(name="model", status="warn", detail="skipped"),
+            CheckResult(name="environment", status="ok", detail="macOS · zsh"),
+        ),
+    )
+    monkeypatch.setattr(cli, "run_doctor", lambda: bad_cfg_report)
+    bad_doc = runner.invoke(cli.app, ["doctor"])
+    assert bad_doc.exit_code == 1
+    assert "YOUR_KEY_HERE" not in bad_doc.output
+
+    warn_report = DoctorReport(
+        config=AppConfig(model="ollama/llama3"),
+        config_path=tmp_path / "config.toml",
+        checks=(
+            CheckResult(name="config", status="ok", detail="model=ollama/llama3"),
+            CheckResult(name="api_key", status="warn", detail="Unknown provider"),
+            CheckResult(name="model", status="warn", detail="skipped"),
+            CheckResult(name="environment", status="ok", detail="macOS · zsh"),
+        ),
+    )
+    monkeypatch.setattr(cli, "run_doctor", lambda: warn_report)
+    warn_doc = runner.invoke(cli.app, ["doctor"])
+    assert warn_doc.exit_code == 0
+    assert "ollama" in warn_doc.output
+    assert "sensei doctor" in warn_doc.output
+
+
+def test_importing_cli_does_not_import_litellm() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, shell_sensei.cli; assert 'litellm' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

@@ -60,6 +60,27 @@ def api_key_envs_for_model(model: str) -> tuple[str, ...]:
     return API_KEY_ENVS.get(provider, ())
 
 
+def key_setup_hint(model: str, shell: str) -> str:
+    """Return a single-line shell command template (placeholder only) to set the API key env var."""
+    envs = api_key_envs_for_model(model)
+    if not envs:
+        provider = (model.split("/", 1)[0] if "/" in model else model).strip() or "your provider"
+        return (
+            f"Set the {provider} API key environment variable in your shell "
+            "(never in config), then run: sensei doctor"
+        )
+
+    var = envs[0]
+    shell_lower = shell.strip().lower()
+    if shell_lower == "fish":
+        return f"set -x {var} 'YOUR_KEY_HERE'"
+    if shell_lower == "powershell":
+        return f'$env:{var}="YOUR_KEY_HERE"'
+    if shell_lower == "cmd":
+        return f"set {var}=YOUR_KEY_HERE"
+    return f"export {var}='YOUR_KEY_HERE'"
+
+
 def _redact_secret(text: str, secret: str) -> str:
     """Mask an API key value if a provider or test exception echoed it."""
     if len(secret) >= 6 and secret in text:

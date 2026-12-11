@@ -13,6 +13,7 @@ from shell_sensei.doctor import (
     DoctorReport,
     api_key_envs_for_model,
     format_report,
+    key_setup_hint,
     run_doctor,
 )
 from shell_sensei.llm import LLMError
@@ -246,3 +247,62 @@ def test_format_report_includes_header_checks_and_summary() -> None:
     assert "[warn] model: skipped: config could not be loaded" in lines
     assert "[ok] environment: Linux · bash · cwd=/tmp · tools: git" in lines
     assert lines[-1] == "doctor: found 1 error(s) - fix the errors above"
+
+
+@pytest.mark.parametrize(
+    ("model", "shell", "expected"),
+    [
+        ("openai/gpt-4o-mini", "zsh", "export OPENAI_API_KEY='YOUR_KEY_HERE'"),
+        ("openai/gpt-4o-mini", "bash", "export OPENAI_API_KEY='YOUR_KEY_HERE'"),
+        ("openai/gpt-4o-mini", "sh", "export OPENAI_API_KEY='YOUR_KEY_HERE'"),
+        (
+            "gemini/gemini-3.5-flash-lite",
+            "zsh",
+            "export GEMINI_API_KEY='YOUR_KEY_HERE'",
+        ),
+        (
+            "gemini/gemini-3.5-flash-lite",
+            "fish",
+            "set -x GEMINI_API_KEY 'YOUR_KEY_HERE'",
+        ),
+        (
+            "anthropic/claude-3-5-sonnet",
+            "powershell",
+            '$env:ANTHROPIC_API_KEY="YOUR_KEY_HERE"',
+        ),
+        (
+            "groq/llama-3.3-70b",
+            "PowerShell",
+            '$env:GROQ_API_KEY="YOUR_KEY_HERE"',
+        ),
+        ("openai/gpt-4o-mini", "cmd", "set OPENAI_API_KEY=YOUR_KEY_HERE"),
+        ("openai/gpt-4o-mini", "nushell", "export OPENAI_API_KEY='YOUR_KEY_HERE'"),
+    ],
+)
+def test_key_setup_hint_known_providers_by_shell(model: str, shell: str, expected: str) -> None:
+    hint = key_setup_hint(model, shell)
+    assert hint == expected
+    assert "\n" not in hint
+    assert "YOUR_KEY_HERE" in hint
+
+
+@pytest.mark.parametrize(
+    ("model", "shell", "expected_provider"),
+    [
+        ("ollama/llama3", "zsh", "ollama"),
+        ("ollama/llama3", "powershell", "ollama"),
+        ("gpt-4o-mini", "bash", "gpt-4o-mini"),
+    ],
+)
+def test_key_setup_hint_unknown_or_bare_model_never_invents_env_var(
+    model: str,
+    shell: str,
+    expected_provider: str,
+) -> None:
+    hint = key_setup_hint(model, shell)
+    assert "\n" not in hint
+    assert "_API_KEY" not in hint
+    assert expected_provider in hint
+    assert "environment variable" in hint.lower()
+    assert "config" in hint.lower()
+    assert "sensei doctor" in hint
