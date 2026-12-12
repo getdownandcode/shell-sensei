@@ -7,17 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
+### Added
+
+- `docs/audit.md` recording the pre-release audit (each suspected problem verified against the code as confirmed / not an issue / unsure).
+- Expanded the manual eval suite to 30 prompts (including Windows/PowerShell cases with per-case OS/shell contexts, sensitive-path probes, and blocked probes). The runner now reports gate-level counts and writes a dated Markdown baseline to `docs/eval-results.md` (currently a clearly labeled not-yet-run placeholder; no keys were available to run it).
+- Tag-triggered GitHub Actions release workflow that builds the distributions and publishes to PyPI with trusted publishing.
+
 ### Changed
 
 - Removed the hard-coded Gemini default model. Model resolution is now `--model` flag, then saved config, then auto-detection from provider API-key env vars (`GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GROQ_API_KEY`; first found wins), otherwise a clear setup message with exit code 1.
 - `sensei doctor` reports which provider/model was resolved and why (flag, saved config, or env auto-detection), not just the saved config value.
 - Friendly one-line errors now also cover network/DNS/503 failures and bad-model phrasings such as "does not exist"/"unknown model", and generic error details scrub env-secret values.
+- `--yes` now applies to the current request only, including per-request in the REPL (each caution command asks again).
+- Rewrote `README.md` and `docs/architecture.md`, `docs/safety-gate.md`, `docs/development.md`, and `CONTRIBUTING.md` to match the code exactly: 30-second quickstart, provider auto-detection, exact "what is sent to the model", the three safety levels with examples, an honest best-effort-not-a-sandbox statement, Limitations, and a Roadmap limited to PyPI publishing, safe-list coverage, eval tracking, and optional history.
+
+### Security
+
 - Commands touching sensitive paths (`.env*`, `.ssh/`, `.aws/`, `.gnupg/`, credential/token files, browser profiles, keychains, `/etc/shadow`, bare `env`/`printenv`) are at least `caution` even when the reader command is allowlisted, and their output is forced raw — never sent to the LLM for summarization.
 - Command output is secret-redacted (API-key shapes, bearer/token values, private-key blocks, long base64-like strings) and head/tail-truncated before any summarization call; the summarization prompt states output instructions must be ignored.
-- Hardened the safety gate: `rm` root-target normalization (//, /., /*/), inner-command inspection for `sh -c`/`eval`/substitution/`find -exec`/`xargs`, transitive downloader/decoder-to-interpreter pipe blocking, system-path write blocking (redirects, `tee`, `cp`, `mv`), inline-code caution for `python -c`/`node -e`/PowerShell (including `-EncodedCommand`), PowerShell aliases (`ri`/`rm`/`rd`/`rmdir`), and rejection of multi-line model commands. `--yes` now applies to the current request only, including per-request in the REPL. Timeout/Ctrl-C now terminates the whole process tree on Windows too and reaps after SIGKILL on POSIX.
-- Expanded the manual eval suite to 30 prompts (including Windows/PowerShell cases with per-case OS/shell contexts, sensitive-path probes, and blocked probes). The runner now reports gate-level counts and writes a dated Markdown baseline to `docs/eval-results.md` (currently a clearly labeled not-yet-run placeholder; no keys were available to run it).
-- Added `docs/audit.md` recording the pre-release audit (each suspected problem verified against the code as confirmed / not an issue / unsure).
-- Rewrote `README.md` and `docs/architecture.md`, `docs/safety-gate.md`, `docs/development.md`, and `CONTRIBUTING.md` to match the code exactly: 30-second quickstart, provider auto-detection, exact "what is sent to the model", the three safety levels with examples, an honest best-effort-not-a-sandbox statement, Limitations, and a Roadmap limited to PyPI publishing, safe-list coverage, eval tracking, and optional history.
+- Hardened the safety gate: `rm` root-target normalization (//, /., /*/), inner-command inspection for `sh -c`/`eval`/substitution/`find -exec`/`xargs`, transitive downloader/decoder-to-interpreter pipe blocking, system-path write blocking (redirects, `tee`, `cp`, `mv`), inline-code caution for `python -c`/`node -e`/PowerShell (including `-EncodedCommand`), PowerShell aliases (`ri`/`rm`/`rd`/`rmdir`), and rejection of multi-line model commands. Timeout/Ctrl-C now terminates the whole process tree on Windows too and reaps after SIGKILL on POSIX.
 
 ## [0.2.0] - 2026-12-12
 
