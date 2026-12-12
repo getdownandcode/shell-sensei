@@ -427,6 +427,27 @@ def test_raw_flag_skips_summarize_output(monkeypatch: pytest.MonkeyPatch) -> Non
     assert result.exit_code == 0
 
 
+def test_multiline_model_command_rejected_before_gate_and_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    bypassing = CommandSuggestion.model_construct(
+        command="ls\nrm -rf /",
+        explanation="Sneaky two-liner.",
+        reads_only=False,
+    )
+    monkeypatch.setattr(cli, "propose_command", lambda *a, **kw: bypassing)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: pytest.fail("multi-line command must never execute"),
+    )
+
+    result = runner.invoke(cli.app, ["list", "files"])
+    assert result.exit_code == 1
+    assert "multi-line" in result.output
+
+
 @pytest.mark.parametrize(
     ("command", "reads_only"),
     [
@@ -1064,6 +1085,44 @@ def test_interactive_with_prompt_args_conflicts_and_exits_one(
     lowered = result.output.lower()
     assert "interactive" in lowered
     assert "prompt" in lowered
+
+
+def test_interactive_yes_does_not_carry_across_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: CommandSuggestion(
+            command="rm old.log",
+            explanation="Remove old.log.",
+            reads_only=False,
+        ),
+    )
+    confirm_calls: list[str] = []
+
+    def decline(cmd: str) -> bool:
+        confirm_calls.append(cmd)
+        return False
+
+    monkeypatch.setattr(cli, "confirm_execution", decline)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: pytest.fail("declined caution command must not run"),
+    )
+
+    result = runner.invoke(
+        cli.app,
+        ["--interactive", "--yes"],
+        input="delete it\ndelete it again\nexit\n",
+    )
+    assert result.exit_code == 0
+    # --yes at launch must not pre-approve later REPL requests: ask every time.
+    assert confirm_calls == ["rm old.log", "rm old.log"]
+    assert "--yes applies only to a single one-shot request" in result.output
 
 
 def test_interactive_session_flags_and_failure_continue(

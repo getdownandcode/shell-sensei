@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -80,6 +82,17 @@ def test_run_command_truncates_large_output() -> None:
     assert res.stdout.startswith("AAAA")
     assert res.stdout.rstrip().endswith("ZZZZ")
     assert len(res.combined_output.encode("utf-8")) <= 500
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group semantics")
+def test_timeout_kills_grandchildren_no_orphans(tmp_path: Path) -> None:
+    pidfile = tmp_path / "grandchild.pid"
+    cmd = f"bash -c 'sleep 30 & echo $! > {pidfile}; wait'"
+    res = run_command(cmd, shell="bash", timeout_seconds=2, stream=False)
+    assert res.timed_out is True
+    grandchild_pid = int(pidfile.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(grandchild_pid, 0)
 
 
 def test_run_command_handles_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:

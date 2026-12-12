@@ -25,6 +25,14 @@ class CommandSuggestion(BaseModel):
     clarification: str | None = None
     flag_breakdown: list[str] | None = None
 
+    @field_validator("command")
+    @classmethod
+    def _validate_single_line(cls, value: str | None) -> str | None:
+        """Reject multi-line commands: the model proposes exactly one command."""
+        if value is not None and ("\n" in value or "\r" in value):
+            raise ValueError("command must be a single line")
+        return value
+
 
 class Verdict(BaseModel):
     """Deterministic safety classification for a shell command."""

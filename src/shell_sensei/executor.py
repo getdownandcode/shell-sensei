@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import signal
@@ -80,27 +81,44 @@ def _build_popen_spec(command: str, shell: str, cwd: str | None) -> tuple[Any, d
 
 
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
-    """Terminate a running child process and its descendants cleanly."""
+    """Terminate a running child process and its whole process tree."""
     if proc.poll() is not None:
         return
 
-    if os.name != "nt":
-        killpg = getattr(os, "killpg", None)
-        if killpg is not None:
-            sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    if os.name == "nt":
+        # proc.terminate() alone leaves grandchildren orphaned on Windows.
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2.0)
+        return
+
+    killpg = getattr(os, "killpg", None)
+    if killpg is not None:
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        try:
+            killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+            return
+        except subprocess.TimeoutExpired:
             try:
-                killpg(proc.pid, signal.SIGTERM)
+                killpg(proc.pid, sigkill)
             except OSError:
-                proc.terminate()
-            try:
-                proc.wait(timeout=1.0)
-                return
-            except subprocess.TimeoutExpired:
-                try:
-                    killpg(proc.pid, sigkill)
-                except OSError:
-                    proc.kill()
-                return
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2.0)
+            return
 
     proc.terminate()
     try:
@@ -177,6 +195,11 @@ def run_command(
         timed_out = True
         _terminate_process_group(proc)
         polled = proc.poll()
+        if polled is None:
+            try:
+                polled = proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                polled = None
         returncode = polled if polled is not None else 124
     except KeyboardInterrupt:
         interrupted = True

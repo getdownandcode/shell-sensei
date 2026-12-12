@@ -144,7 +144,10 @@ def _process_prompt(
         print_clarification(suggestion.clarification or suggestion.explanation)
         return 0
 
-    command = suggestion.command
+    command = suggestion.command.strip()
+    if "\n" in command or "\r" in command:
+        print_error("Refusing multi-line command proposed by the model.")
+        return 1
     verdict = _escalate_if_mutating(classify(command, env_ctx), suggestion.reads_only)
     print_command_plan(suggestion, verdict, show_explain=explain)
 
@@ -220,9 +223,18 @@ def _run_interactive_workflow(
     explain: bool,
     model: str | None,
 ) -> None:
-    """Run an interactive prompt loop sharing session options across requests."""
+    """Run an interactive prompt loop sharing session options across requests.
+
+    ``--yes`` is deliberately not carried across requests: it approves one
+    request only, so every caution command in the loop asks again.
+    """
     resolved_model = _start_session(model)
     typer.echo("Interactive mode: type 'exit' or 'quit' (or press Ctrl-D/Ctrl-C) to leave.")
+    if yes:
+        typer.echo(
+            "Note: --yes applies only to a single one-shot request; here each "
+            "caution command will ask for confirmation."
+        )
 
     while True:
         try:
@@ -241,7 +253,7 @@ def _run_interactive_workflow(
             line,
             model=resolved_model,
             dry_run=dry_run,
-            yes=yes,
+            yes=False,
             raw=raw,
             explain=explain,
         )

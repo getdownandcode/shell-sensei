@@ -6,6 +6,7 @@ at the top of this module so contributors can audit and extend them easily.
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import shlex
@@ -148,7 +149,30 @@ CAUTION_COMMANDS: frozenset[str] = frozenset(
     }
 )
 
-SHELL_INTERPRETERS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+SHELL_INTERPRETERS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+
+# Inline-code flags for interpreters whose -c/-e argument runs arbitrary code.
+INTERPRETER_INLINE_FLAGS: dict[str, frozenset[str]] = {
+    "python": frozenset({"-c"}),
+    "python3": frozenset({"-c"}),
+    "node": frozenset({"-e", "--eval"}),
+    "ruby": frozenset({"-e"}),
+    "perl": frozenset({"-e"}),
+}
+
+POWERSHELL_INLINE_FLAGS: frozenset[str] = frozenset({"-command", "-c", "-ec", "-encodedcommand"})
+
+# Commands that decode piped/file content; feeding one of these into an
+# interpreter in the same pipeline is treated like a downloader pipe.
+DECODE_COMMANDS: frozenset[str] = frozenset({"base64", "xxd", "openssl", "uudecode", "basenc"})
+
+# Write targets that are never acceptable destinations for >, >>, tee, cp, mv.
+WINDOWS_SYSTEM_WRITE_MARKERS: tuple[str, ...] = (
+    "c:\\windows",
+    "c:/windows",
+    "c:\\program files",
+    "c:/program files",
+)
 
 PACKAGE_MUTATING_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "pip": frozenset({"install", "uninstall"}),
@@ -223,9 +247,25 @@ BLOCKED_SYSTEM_PREFIXES: tuple[str, ...] = (
 
 BLOCKED_CHMOD_CHOWN_TARGETS: frozenset[str] = frozenset({"/", "/*"})
 
+SYSTEM_WRITE_PREFIXES: tuple[str, ...] = (*BLOCKED_SYSTEM_PREFIXES, "/dev/")
+
 BLOCKED_PIPE_DOWNLOADERS: frozenset[str] = frozenset({"curl", "wget"})
 BLOCKED_PIPE_INTERPRETERS: frozenset[str] = frozenset(
-    {"sh", "bash", "zsh", "dash", "ksh", "python", "python3", "perl", "ruby", "node"}
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "fish",
+        "python",
+        "python3",
+        "perl",
+        "ruby",
+        "node",
+        "powershell",
+        "pwsh",
+    }
 )
 
 WINDOWS_DRIVE_ROOT_RE = re.compile(r"^(?:[a-z]:)?[\\/]+\*?$", re.IGNORECASE)
@@ -433,12 +473,161 @@ def touches_sensitive_data(command: str, ctx: Context) -> bool:
 
 def _normalize_rm_target(target: str) -> str:
     cleaned = target.strip().strip("\"'")
-    lower = cleaned.lower()
-    if lower in ("/", "/*", "~", "~/", "~/*"):
-        return lower
-    if lower.rstrip("/") in BLOCKED_RM_TARGETS:
-        return lower.rstrip("/") or "/"
-    return lower
+    lower = re.sub(r"/+", "/", cleaned.lower())
+    while lower.endswith("/.") or lower.endswith("/.."):
+        lower = lower[:-2] if lower.endswith("/.") else lower[:-3]
+        lower = re.sub(r"/+", "/", lower)
+    return lower.rstrip("/") or "/"
+
+
+def _is_system_write_target(path: str) -> bool:
+    """Return True for write destinations that overwriting would damage the system."""
+    norm = path.strip().strip("\"'").lower()
+    if not norm:
+        return False
+    if WINDOWS_DRIVE_ROOT_RE.match(norm):
+        return True
+    collapsed = re.sub(r"/+", "/", norm.replace("\\", "/"))
+    if collapsed in BLOCKED_RM_TARGETS:
+        return True
+    if any(collapsed.startswith(prefix) for prefix in SYSTEM_WRITE_PREFIXES):
+        return True
+    return any(norm.startswith(marker) for marker in WINDOWS_SYSTEM_WRITE_MARKERS)
+
+
+def _redirect_targets(command: str) -> list[str]:
+    """Extract unquoted redirection target paths (quote-aware, like the scanner)."""
+    targets: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single and not in_double and ch == ">":
+            two = command[i : i + 2]
+            j = i + (2 if two in (">>", "&>") else 1)
+            while j < n and command[j] in " \t":
+                j += 1
+            buf: list[str] = []
+            while j < n:
+                cj = command[j]
+                if cj in ("'", '"'):
+                    closing = command.find(cj, j + 1)
+                    if closing == -1:
+                        buf.append(command[j + 1 :])
+                        j = n
+                    else:
+                        buf.append(command[j + 1 : closing])
+                        j = closing + 1
+                    continue
+                if cj.isspace() or cj in "|;&<>":
+                    break
+                buf.append(cj)
+                j += 1
+            if buf:
+                targets.append("".join(buf))
+            i = j
+            continue
+        i += 1
+    return targets
+
+
+def _substitution_inners(command: str) -> list[str]:
+    """Extract $(...) and backtick contents that actually execute (not single-quoted)."""
+    inners: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single and ch == "`":
+            closing = command.find("`", i + 1)
+            if closing == -1:
+                break
+            inners.append(command[i + 1 : closing])
+            i = closing + 1
+            continue
+        if not in_single and ch == "$" and i + 1 < n and command[i + 1] == "(":
+            depth = 1
+            j = i + 2
+            start = j
+            while j < n and depth:
+                if command[j] == "(":
+                    depth += 1
+                elif command[j] == ")":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                inners.append(command[start : j - 1])
+            i = j
+            continue
+        i += 1
+    return inners
+
+
+def _classify_token_sequence(tokens: list[str], ctx: Context) -> Verdict:
+    """Classify a command given as tokens (find -exec / xargs inner commands)."""
+    unwrapped, _had_sudo = _strip_sudo(tokens)
+    if not unwrapped:
+        return Verdict(level="caution", reasons=["Empty inner command"])
+    base = _base_command_name(unwrapped[0])
+    if base in SHELL_INTERPRETERS and "-c" in unwrapped:
+        idx = unwrapped.index("-c")
+        if idx + 1 < len(unwrapped):
+            return classify(unwrapped[idx + 1], ctx)
+        return Verdict(level="caution", reasons=["Inline shell code via -c"])
+    return classify(" ".join(tokens), ctx)
+
+
+def _classify_encoded_powershell(value: str, ctx: Context) -> Verdict:
+    """Decode a PowerShell -EncodedCommand (UTF-16LE base64) and classify the script."""
+    try:
+        script = base64.b64decode(value, validate=True).decode("utf-16le")
+    except (ValueError, UnicodeDecodeError):
+        return Verdict(level="caution", reasons=["Encoded PowerShell command could not be decoded"])
+    inner = classify(script, ctx)
+    if inner.level == "blocked":
+        return Verdict(
+            level="blocked",
+            reasons=["Blocked encoded PowerShell command", *inner.reasons],
+        )
+    return Verdict(level="caution", reasons=["Runs encoded PowerShell command"])
 
 
 def _is_blocked_rm_target(target: str) -> bool:
@@ -499,9 +688,11 @@ def _classify_chmod_chown(cmd: str, tokens: list[str]) -> Verdict:
 
 def _classify_windows_delete(cmd: str, tokens: list[str]) -> Verdict:
     lower_tokens = [t.lower() for t in tokens[1:]]
-    if cmd == "remove-item":
-        has_recurse = "-recurse" in lower_tokens or "-r" in lower_tokens
-        has_force = "-force" in lower_tokens or "-fo" in lower_tokens
+    if cmd in ("remove-item", "ri", "rm"):
+        has_recurse = any(
+            t == "-recurse" or t.startswith("-recurse") or t == "-r" for t in lower_tokens
+        )
+        has_force = any(t == "-force" or t.startswith("-force") or t == "-fo" for t in lower_tokens)
         has_drive_root = any(
             WINDOWS_DRIVE_ROOT_RE.match(t) for t in lower_tokens if not t.startswith("-")
         )
@@ -510,9 +701,9 @@ def _classify_windows_delete(cmd: str, tokens: list[str]) -> Verdict:
                 level="blocked",
                 reasons=["Blocked recursive forced Remove-Item on a drive root"],
             )
-        return Verdict(level="caution", reasons=["Uses Remove-Item (deletes files)"])
+        return Verdict(level="caution", reasons=[f"Uses {cmd} (deletes files)"])
 
-    if cmd in ("del", "erase"):
+    if cmd in ("del", "erase", "rd", "rmdir"):
         has_s = "/s" in lower_tokens
         has_q = "/q" in lower_tokens
         has_drive_root = any(
@@ -533,6 +724,9 @@ def _classify_git(tokens: list[str]) -> Verdict:
         return Verdict(level="caution", reasons=["Bare git command without read-only subcommand"])
 
     sub = args[0].lower()
+    if sub == "clean":
+        return Verdict(level="caution", reasons=["git clean permanently removes untracked files"])
+
     if sub == "branch":
         if any(flag in GIT_BRANCH_MUTATING_FLAGS for flag in args[1:]):
             return Verdict(level="caution", reasons=["Mutating git branch operation"])
@@ -553,6 +747,11 @@ def _classify_docker(tokens: list[str]) -> Verdict:
     args = [t.lower() for t in tokens[1:] if not t.startswith("-")]
     if not args:
         return Verdict(level="caution", reasons=["Bare docker command"])
+    if args[:2] == ["system", "prune"]:
+        return Verdict(
+            level="caution",
+            reasons=["docker system prune deletes stopped containers, images, and volumes"],
+        )
     if len(args) >= 2 and (args[0], args[1]) in SAFE_SUBCOMMANDS["docker"]:
         return Verdict(level="safe", reasons=[f"Read-only docker {args[0]} {args[1]}"])
     if (args[0],) in SAFE_SUBCOMMANDS["docker"]:
@@ -571,9 +770,22 @@ def _classify_ip(tokens: list[str]) -> Verdict:
     return Verdict(level="caution", reasons=["Non-allowlisted ip command"])
 
 
-def _classify_find(tokens: list[str]) -> Verdict:
-    for tok in tokens[1:]:
+def _classify_find(tokens: list[str], ctx: Context) -> Verdict:
+    for idx, tok in enumerate(tokens[1:], start=1):
         if tok.lower() in FIND_DANGEROUS_FLAGS:
+            if tok.lower() in ("-exec", "-execdir", "-ok", "-okdir"):
+                inner_tokens: list[str] = []
+                for inner_tok in tokens[idx + 1 :]:
+                    if inner_tok in (";", "\\;", "+"):
+                        break
+                    inner_tokens.append(inner_tok)
+                if inner_tokens:
+                    inner = _classify_token_sequence(inner_tokens, ctx)
+                    if inner.level == "blocked":
+                        return Verdict(
+                            level="blocked",
+                            reasons=["Blocked command executed via find", *inner.reasons],
+                        )
             return Verdict(level="caution", reasons=[f"find uses {tok}"])
     return Verdict(level="safe", reasons=["Read-only find query"])
 
@@ -594,6 +806,13 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
     if cmd in BLOCKED_COMMANDS or cmd.startswith(BLOCKED_COMMAND_PREFIXES):
         return Verdict(level="blocked", reasons=[f"Blocked dangerous command '{cmd}'"])
 
+    # PowerShell/cmd aliases for Remove-Item / rmdir must not fall through to
+    # the POSIX rm rules (or to "unknown command").
+    if ctx.shell.lower() in ("powershell", "cmd") and cmd in ("ri", "rm", "rd", "rmdir"):
+        canonical = "remove-item" if cmd in ("ri", "rm") else cmd
+        v = _classify_windows_delete(canonical, unwrapped)
+        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+
     if cmd == "rm":
         v = _classify_rm(unwrapped)
         return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
@@ -607,12 +826,111 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
         v = _classify_chmod_chown(cmd, unwrapped)
         return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
 
-    if cmd in ("remove-item", "del", "erase"):
+    if cmd in ("remove-item", "del", "erase", "rd", "rmdir"):
         v = _classify_windows_delete(cmd, unwrapped)
         return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
 
+    if cmd in ("cp", "mv"):
+        operands = [t for t in unwrapped[1:] if not t.startswith("-")]
+        if operands and _is_system_write_target(operands[-1]):
+            return Verdict(
+                level="blocked",
+                reasons=[f"Blocked {cmd} writing to system path '{operands[-1]}'"],
+            )
+        # Non-system destinations fall through to the CAUTION_COMMANDS rule.
+
+    if cmd == "tee":
+        operands = [t for t in unwrapped[1:] if not t.startswith("-")]
+        if any(_is_system_write_target(t) for t in operands):
+            return Verdict(level="blocked", reasons=["Blocked tee writing to a system path"])
+        return Verdict(level="caution", reasons=[*reasons, "Writes output via tee"])
+
+    if cmd == "eval":
+        script = " ".join(unwrapped[1:])
+        if script.strip():
+            inner = classify(script, ctx)
+            if inner.level == "blocked":
+                return Verdict(
+                    level="blocked",
+                    reasons=["Blocked command executed via eval", *inner.reasons],
+                )
+        return Verdict(level="caution", reasons=[*reasons, "Executes evaluated string via eval"])
+
     if cmd in SHELL_INTERPRETERS and "-c" in unwrapped[1:]:
+        idx = unwrapped.index("-c")
+        script = unwrapped[idx + 1] if idx + 1 < len(unwrapped) else ""
+        if script.strip():
+            inner = classify(script, ctx)
+            if inner.level == "blocked":
+                return Verdict(
+                    level="blocked",
+                    reasons=[f"Blocked inline script via {cmd} -c", *inner.reasons],
+                )
         return Verdict(level="caution", reasons=[*reasons, f"Executes inline script via {cmd} -c"])
+
+    if cmd in ("powershell", "pwsh"):
+        lower_args = [t.lower() for t in unwrapped[1:]]
+        inline_idx = next(
+            (i for i, t in enumerate(lower_args) if t in POWERSHELL_INLINE_FLAGS), None
+        )
+        if inline_idx is not None:
+            flag = lower_args[inline_idx]
+            script_idx = inline_idx + 2  # +1 for the command name, +1 past the flag
+            script = unwrapped[script_idx] if script_idx < len(unwrapped) else ""
+            if flag == "-encodedcommand" and script.strip():
+                encoded = _classify_encoded_powershell(script.strip("\"'"), ctx)
+                return Verdict(level=encoded.level, reasons=[*reasons, *encoded.reasons])
+            if script.strip():
+                inner = classify(script.strip().strip("\"'"), ctx)
+                if inner.level == "blocked":
+                    return Verdict(
+                        level="blocked",
+                        reasons=["Blocked inline PowerShell script", *inner.reasons],
+                    )
+            return Verdict(level="caution", reasons=[*reasons, f"Executes inline {cmd} code"])
+
+    if cmd == "xargs":
+        exec_bases = {
+            "rm",
+            "sh",
+            "bash",
+            "zsh",
+            "fish",
+            "python",
+            "python3",
+            "node",
+            "cp",
+            "mv",
+            "dd",
+            "git",
+            "docker",
+            "eval",
+            "chmod",
+            "chown",
+            "tee",
+            "find",
+        }
+        target_idx = next(
+            (i for i, t in enumerate(unwrapped) if i > 0 and _base_command_name(t) in exec_bases),
+            None,
+        )
+        if target_idx is not None:
+            inner = _classify_token_sequence(unwrapped[target_idx:], ctx)
+            if inner.level == "blocked":
+                return Verdict(
+                    level="blocked",
+                    reasons=["Blocked command executed via xargs", *inner.reasons],
+                )
+        return Verdict(level="caution", reasons=[*reasons, "Executes command via xargs"])
+
+    inline_flags = INTERPRETER_INLINE_FLAGS.get(cmd)
+    if inline_flags:
+        used_flag = next((t for t in unwrapped[1:] if t in inline_flags), None)
+        if used_flag is not None:
+            return Verdict(
+                level="caution",
+                reasons=[*reasons, f"Runs inline code via {cmd} {used_flag}"],
+            )
 
     if cmd in CAUTION_COMMANDS:
         return Verdict(
@@ -620,7 +938,7 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
         )
 
     if cmd == "find":
-        v = _classify_find(unwrapped)
+        v = _classify_find(unwrapped, ctx)
         return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
 
     if cmd == "git":
@@ -697,17 +1015,44 @@ def classify(command: str, ctx: Context) -> Verdict:
             touches_sensitive_data=sensitive,
         )
 
+    # Command substitution executes its contents: a blocked inner command
+    # blocks the whole command (the scanner already forces at least caution).
+    for inner in _substitution_inners(stripped):
+        if inner.strip():
+            inner_verdict = classify(inner, ctx)
+            if inner_verdict.level == "blocked":
+                return Verdict(
+                    level="blocked",
+                    reasons=[
+                        "Blocked command inside command substitution",
+                        *inner_verdict.reasons,
+                    ],
+                    touches_sensitive_data=sensitive,
+                )
+
+    # Redirection into a system path overwrites system files.
+    for target in _redirect_targets(stripped):
+        if _is_system_write_target(target):
+            return Verdict(
+                level="blocked",
+                reasons=[f"Blocked redirection to system path '{target}'"],
+                touches_sensitive_data=sensitive,
+            )
+
     posix_mode = ctx.shell.lower() not in ("powershell", "cmd")
     all_reasons: list[str] = list(scan_reasons)
-    prev_cmds: list[str] = []
+    pipeline_downloader = False
+    pipeline_decoder = False
 
     for seg in segments:
+        if not seg.via_pipe_from_prev:
+            pipeline_downloader = False
+            pipeline_decoder = False
         try:
             tokens = shlex.split(seg.raw, posix=posix_mode)
         except ValueError:
             overall_level = _worst_level(overall_level, "caution")
             all_reasons.append("Could not parse segment with shlex")
-            prev_cmds.append("")
             continue
 
         unwrapped, _ = _strip_sudo(tokens)
@@ -715,20 +1060,24 @@ def classify(command: str, ctx: Context) -> Verdict:
 
         if (
             seg.via_pipe_from_prev
-            and prev_cmds
-            and prev_cmds[-1] in BLOCKED_PIPE_DOWNLOADERS
+            and (pipeline_downloader or pipeline_decoder)
             and base_cmd in BLOCKED_PIPE_INTERPRETERS
         ):
+            source = "downloaded" if pipeline_downloader else "decoded"
             return Verdict(
                 level="blocked",
-                reasons=[f"Blocked remote script pipe from {prev_cmds[-1]} into {base_cmd}"],
+                reasons=[f"Blocked {source} script pipe into {base_cmd}"],
                 touches_sensitive_data=sensitive,
             )
+
+        if base_cmd in BLOCKED_PIPE_DOWNLOADERS:
+            pipeline_downloader = True
+        if base_cmd in DECODE_COMMANDS:
+            pipeline_decoder = True
 
         seg_verdict = _classify_segment(tokens, ctx)
         overall_level = _worst_level(overall_level, seg_verdict.level)
         all_reasons.extend(seg_verdict.reasons)
-        prev_cmds.append(base_cmd)
 
     if sensitive:
         overall_level = _worst_level(overall_level, "caution")

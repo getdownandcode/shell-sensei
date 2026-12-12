@@ -75,6 +75,18 @@ def test_parse_suggestion_rejects_bad_json_and_bad_schema() -> None:
         _parse_suggestion(json.dumps({"command": "ls"}))
 
 
+def test_parse_suggestion_rejects_multiline_command() -> None:
+    payload = {
+        "command": "ls\nrm -rf /",
+        "explanation": "Two commands in one string.",
+        "reads_only": False,
+        "clarification": None,
+        "flag_breakdown": None,
+    }
+    with pytest.raises(ValueError):
+        _parse_suggestion(json.dumps(payload))
+
+
 def test_propose_command_valid_json(monkeypatch: pytest.MonkeyPatch) -> None:
     recorded: list[tuple[str, list[dict[str, str]]]] = []
 

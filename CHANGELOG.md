@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Friendly one-line errors now also cover network/DNS/503 failures and bad-model phrasings such as "does not exist"/"unknown model", and generic error details scrub env-secret values.
 - Commands touching sensitive paths (`.env*`, `.ssh/`, `.aws/`, `.gnupg/`, credential/token files, browser profiles, keychains, `/etc/shadow`, bare `env`/`printenv`) are at least `caution` even when the reader command is allowlisted, and their output is forced raw — never sent to the LLM for summarization.
 - Command output is secret-redacted (API-key shapes, bearer/token values, private-key blocks, long base64-like strings) and head/tail-truncated before any summarization call; the summarization prompt states output instructions must be ignored.
+- Hardened the safety gate: `rm` root-target normalization (//, /., /*/), inner-command inspection for `sh -c`/`eval`/substitution/`find -exec`/`xargs`, transitive downloader/decoder-to-interpreter pipe blocking, system-path write blocking (redirects, `tee`, `cp`, `mv`), inline-code caution for `python -c`/`node -e`/PowerShell (including `-EncodedCommand`), PowerShell aliases (`ri`/`rm`/`rd`/`rmdir`), and rejection of multi-line model commands. `--yes` now applies to the current request only, including per-request in the REPL. Timeout/Ctrl-C now terminates the whole process tree on Windows too and reaps after SIGKILL on POSIX.
 
 ## [0.2.0] - 2026-12-12
 
