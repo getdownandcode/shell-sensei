@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -50,8 +51,10 @@ def test_version_flag() -> None:
 def test_help_flag() -> None:
     result = runner.invoke(cli.app, ["--help"])
     assert result.exit_code == 0
-    assert "shell-sensei" in result.stdout
-    assert "--interactive" in result.stdout
+    ansi_re = r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
+    normalized = re.sub(r"\s+", "", re.sub(ansi_re, "", result.stdout))
+    assert "shell-sensei" in normalized
+    assert "--interactive" in normalized
 
 
 def test_no_args_shows_help() -> None:

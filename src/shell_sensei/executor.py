@@ -85,19 +85,22 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
         return
 
     if os.name != "nt":
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            proc.terminate()
-        try:
-            proc.wait(timeout=1.0)
-            return
-        except subprocess.TimeoutExpired:
+        killpg = getattr(os, "killpg", None)
+        if killpg is not None:
+            sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                killpg(proc.pid, signal.SIGTERM)
             except OSError:
-                proc.kill()
-            return
+                proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+                return
+            except subprocess.TimeoutExpired:
+                try:
+                    killpg(proc.pid, sigkill)
+                except OSError:
+                    proc.kill()
+                return
 
     proc.terminate()
     try:

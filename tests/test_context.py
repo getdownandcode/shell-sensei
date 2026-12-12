@@ -31,6 +31,7 @@ def test_detect_shell_windows_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SHELL", raising=False)
     monkeypatch.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
     monkeypatch.delenv("PSEXECUTIONPOLICYPREFERENCE", raising=False)
+    monkeypatch.delenv("POWERSHELL_DISTRIBUTION_CHANNEL", raising=False)
     assert detect_shell("Windows") == "cmd"
 
 
