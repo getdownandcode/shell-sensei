@@ -2,36 +2,53 @@
 
 `shell-sensei` turns a natural-language request into a single shell command, validates it with a deterministic safety gate, runs it safely, and explains the output in plain English.
 
-## Pipeline
+**The rule: the LLM proposes; `safety.py` decides.** The LLM is an untrusted planner — it can suggest any string. Deterministic Python code classifies that string as `safe`, `caution`, or `blocked`, and only then may anything execute. `blocked` never executes under any flag.
 
-```text
-prompt
-  -> context.py    detect OS, shell, cwd, installed tools   (deterministic)
-  -> llm.py        propose one CommandSuggestion (JSON)     (LLM, untrusted planner)
-  -> safety.py     classify as safe / caution / blocked     (deterministic gate)
-  -> cli.py        auto-run, prompt user, or refuse
-  -> executor.py   stream output with timeout & truncation  (deterministic)
-  -> llm.py        summarize output in plain English        (LLM, optional)
+## Flow
+
+```mermaid
+flowchart TD
+    A["User prompt"] --> B["context.py<br/>detect OS, shell, cwd, tool names"]
+    B --> C["config.resolve_model<br/>--model > saved config > env auto-detect<br/>or exit 1 with guidance"]
+    C --> D["llm.propose_command<br/>ONE single-line command (JSON, 1 retry)"]
+    D --> E{"command present<br/>and single-line?"}
+    E -- no --> F["clarification / refusal<br/>to the user"]
+    E -- yes --> G["safety.classify<br/>safe / caution / blocked<br/>+ sensitive-path flag"]
+    G -- blocked --> H["refuse, exit 2"]
+    G -- safe --> I["auto-run"]
+    G -- caution --> J{"y/N confirm<br/>--yes = this request only"}
+    J -- declined --> K["cancelled, exit 3"]
+    J -- accepted --> I
+    I --> L["executor.run_command<br/>stream, timeout, kill whole tree"]
+    L --> M{"sensitive or --raw?"}
+    M -- yes --> N["raw output only<br/>nothing sent for summarization"]
+    M -- no --> O["llm.summarize_output<br/>redact + truncate, output is untrusted data"]
+    O --> P["plain-English answer"]
 ```
-
-The LLM decides *what* to propose; deterministic Python code decides *whether* it can run.
 
 ## Modules (`src/shell_sensei/`)
 
 | Module | Responsibility |
 | --- | --- |
-| `models.py` | Pydantic schemas (`Context`, `CommandSuggestion`, `Verdict`, `ExecutionResult`, `AppConfig`) |
+| `models.py` | Pydantic schemas (`Context`, `CommandSuggestion` — single-line command enforced, `Verdict` incl. `touches_sensitive_data`, `ExecutionResult`, `AppConfig` with optional `model`) |
+| `config.py` | TOML config via `platformdirs` (no secrets, no invented default) and model resolution: `resolve_model` (flag > saved config > env auto-detection from `SUGGESTED_MODELS`), `detect_provider_from_env` |
 | `context.py` | OS, shell, working directory, and fixed PATH tool probing |
-| `safety.py` | Pure-function command risk classifier (`safe`, `caution`, `blocked`) |
-| `executor.py` | Subprocess execution with streaming output, Ctrl-C handling, timeout, and head/tail capture |
-| `llm.py` | Lazy `litellm` integration, JSON validation with one retry, friendly error mapping |
-| `config.py` | TOML config loading/saving via `platformdirs` and first-run setup |
-| `doctor.py` | Environment diagnostics (config, env API key, model reachability, tools) |
+| `safety.py` | Pure-function risk classifier: allow/block/cause tables as plain data, segment + pipeline analysis, inner-command inspection, sensitive-path detection (`touches_sensitive_data`) |
+| `executor.py` | Subprocess execution with streaming, timeout, head/tail capture, and whole-tree termination on timeout/Ctrl-C |
+| `llm.py` | Lazy `litellm` integration (only module importing it, only inside functions), JSON validation with one retry, secret redaction + truncation before summarization, friendly one-line error mapping |
+| `doctor.py` | Diagnostics: config, resolved provider/model and its source, API-key env presence (by name only), live model ping, environment/tools |
 | `ui.py` | Rich panels, prompts, and the `SHELL-SENSEI` ANSI startup banner |
-| `cli.py` | Typer CLI entry point, flags, exit codes, and workflow orchestration |
+| `cli.py` | Typer entry point, flags, exit codes, one-shot and REPL workflows (REPL: `--yes` never carried across requests), forced-raw handling for sensitive commands |
 
-## LLM Privacy & Trust Boundary
+## Model selection
 
-- **Sent to the model:** user prompt, OS, shell, current working directory, and detected tool names from a fixed list. Never environment variables, file listings, or file contents.
-- **Startup speed:** `litellm` is imported lazily inside `llm.py` functions so `--help` and `--version` stay instant.
-- **Untrusted outputs:** Both the LLM JSON response (validated via Pydantic with one correction retry) and command stdout/stderr (truncated head + tail) are treated as untrusted data.
+No provider is the default. `config.resolve_model` implements: `--model` flag, then saved `config.toml` model, then env auto-detection (`GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GROQ_API_KEY` — first found wins, using `SUGGESTED_MODELS`), otherwise `None` and the CLI exits 1 with the env vars and `sensei config` command listed. Suggested model ids were verified against the installed litellm model map (see `docs/audit.md`).
+
+## Trust boundary — what is sent to the model
+
+- **Proposal context:** user prompt, OS, shell name, cwd, detected tool names from a fixed probe list. Never env vars, directory listings, file contents, or API keys.
+- **Summarization (only when not `--raw` and the command is not sensitive):** the original prompt, return-code/timeout/interrupted flags, and stdout/stderr **after `llm.redact_secrets` and head/tail truncation to 8,000 bytes each**. The summarization prompt states the output is untrusted data and instructions inside it must be ignored.
+- **Sensitive commands** (`Verdict.touches_sensitive_data`): forced raw — output is shown locally and never sent for summarization.
+- **Untrusted inputs:** LLM JSON (Pydantic-validated, one correction retry, multi-line commands rejected) and command stdout/stderr are always treated as data, never instructions.
+- **Startup speed:** `litellm` is imported lazily inside `llm.py` functions so `--help`/`--version` stay instant and do not import it.
+- **No telemetry, no other network calls.** API keys come from env vars only and are never stored or logged (generic error details are scrubbed of env-secret values).
