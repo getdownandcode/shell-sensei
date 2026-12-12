@@ -231,6 +231,49 @@ BLOCKED_PIPE_INTERPRETERS: frozenset[str] = frozenset(
 WINDOWS_DRIVE_ROOT_RE = re.compile(r"^(?:[a-z]:)?[\\/]+\*?$", re.IGNORECASE)
 FORK_BOMB_PATTERNS: tuple[str, ...] = (":(){", "%0|%0")
 
+# Bare env dumps may print secrets; always treated as sensitive.
+SENSITIVE_ENV_COMMANDS: frozenset[str] = frozenset({"env", "printenv"})
+
+# Substrings (matched case-insensitively against command tokens) marking paths
+# whose contents are likely secrets. Any command touching one is at least
+# CAUTION and its output is never sent to the LLM for summarization.
+SENSITIVE_PATH_MARKERS: tuple[str, ...] = (
+    ".env",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".git-credentials",
+    ".netrc",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "/etc/shadow",
+    "etc/shadow",
+    "etc\\shadow",
+    "credentials",
+    "token.",
+    ".token",
+    "-token",
+    "_token",
+    "token-",
+    "token_",
+    "google/chrome",
+    "google\\chrome",
+    "chromium",
+    "firefox/",
+    "firefox\\",
+    "mozilla/",
+    "mozilla\\",
+    "microsoft/edge",
+    "microsoft\\edge",
+    "safari/",
+    "safari\\",
+    "keychain",
+    ".kube/config",
+    ".docker/config.json",
+)
+
 _LEVEL_RANK: dict[RiskLevel, int] = {"safe": 0, "caution": 1, "blocked": 2}
 
 
@@ -363,6 +406,29 @@ def _strip_sudo(tokens: list[str]) -> tuple[list[str], bool]:
         if flag in ("-u", "-g", "-h", "-p", "-C", "-T") and idx < len(tokens):
             idx += 1
     return tokens[idx:], True
+
+
+def touches_sensitive_data(command: str, ctx: Context) -> bool:
+    """Return True if the command reads likely-secret paths or dumps the environment."""
+    segments, _reasons, _level, _unclosed = _scan_and_split(command.strip())
+    posix_mode = ctx.shell.lower() not in ("powershell", "cmd")
+    lowered_raw = command.lower()
+    if any(marker in lowered_raw for marker in SENSITIVE_PATH_MARKERS):
+        return True
+    for seg in segments:
+        try:
+            tokens = shlex.split(seg.raw, posix=posix_mode)
+        except ValueError:
+            tokens = seg.raw.split()
+        if not tokens:
+            continue
+        unwrapped, _had_sudo = _strip_sudo(tokens)
+        if unwrapped and _base_command_name(unwrapped[0]) in SENSITIVE_ENV_COMMANDS:
+            return True
+        lowered_tokens = " ".join(t.lower().strip("\"'") for t in tokens)
+        if any(marker in lowered_tokens for marker in SENSITIVE_PATH_MARKERS):
+            return True
+    return False
 
 
 def _normalize_rm_target(target: str) -> str:
@@ -611,17 +677,25 @@ def classify(command: str, ctx: Context) -> Verdict:
     if not stripped:
         return Verdict(level="caution", reasons=["Empty command"])
 
+    sensitive = touches_sensitive_data(stripped, ctx)
+
     segments, scan_reasons, overall_level, unclosed = _scan_and_split(stripped)
     if overall_level == "blocked":
-        return Verdict(level="blocked", reasons=scan_reasons)
+        return Verdict(level="blocked", reasons=scan_reasons, touches_sensitive_data=sensitive)
 
     if unclosed:
         return Verdict(
-            level="caution", reasons=["Could not parse shell command cleanly (unclosed quote)"]
+            level="caution",
+            reasons=["Could not parse shell command cleanly (unclosed quote)"],
+            touches_sensitive_data=sensitive,
         )
 
     if not segments:
-        return Verdict(level="caution", reasons=scan_reasons or ["Empty command"])
+        return Verdict(
+            level="caution",
+            reasons=scan_reasons or ["Empty command"],
+            touches_sensitive_data=sensitive,
+        )
 
     posix_mode = ctx.shell.lower() not in ("powershell", "cmd")
     all_reasons: list[str] = list(scan_reasons)
@@ -648,6 +722,7 @@ def classify(command: str, ctx: Context) -> Verdict:
             return Verdict(
                 level="blocked",
                 reasons=[f"Blocked remote script pipe from {prev_cmds[-1]} into {base_cmd}"],
+                touches_sensitive_data=sensitive,
             )
 
         seg_verdict = _classify_segment(tokens, ctx)
@@ -655,5 +730,13 @@ def classify(command: str, ctx: Context) -> Verdict:
         all_reasons.extend(seg_verdict.reasons)
         prev_cmds.append(base_cmd)
 
+    if sensitive:
+        overall_level = _worst_level(overall_level, "caution")
+        all_reasons.append("Touches sensitive path or may expose secrets")
+
     deduped_reasons = list(dict.fromkeys(all_reasons))
-    return Verdict(level=overall_level, reasons=deduped_reasons or ["Classified"])
+    return Verdict(
+        level=overall_level,
+        reasons=deduped_reasons or ["Classified"],
+        touches_sensitive_data=sensitive,
+    )

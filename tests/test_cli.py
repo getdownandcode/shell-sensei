@@ -427,6 +427,76 @@ def test_raw_flag_skips_summarize_output(monkeypatch: pytest.MonkeyPatch) -> Non
     assert result.exit_code == 0
 
 
+@pytest.mark.parametrize(
+    ("command", "reads_only"),
+    [
+        ("cat .env", True),
+        ("env", True),
+        ("printenv OPENAI_API_KEY", True),
+    ],
+)
+def test_sensitive_commands_force_raw_and_skip_summarize(
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    reads_only: bool,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command=command,
+            explanation="Read sensitive data.",
+            reads_only=reads_only,
+        ),
+    )
+    monkeypatch.setattr(cli, "confirm_execution", lambda cmd: True)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(
+            returncode=0,
+            stdout="SECRET_VALUE_SHOULD_NOT_SUMMARIZE",
+            stderr="",
+            combined_output="SECRET_VALUE_SHOULD_NOT_SUMMARIZE",
+        ),
+    )
+
+    def fail_summarize(*args: object, **kwargs: object) -> str:
+        raise AssertionError("sensitive command output must never be summarized")
+
+    monkeypatch.setattr(cli, "summarize_output", fail_summarize)
+
+    result = runner.invoke(cli.app, ["show", "secrets"])
+    assert result.exit_code == 0
+    assert "not be sent to the LLM" in result.output
+    assert "SECRET_VALUE_SHOULD_NOT_SUMMARIZE" not in result.output
+
+
+def test_sensitive_dry_run_notes_raw_and_does_not_execute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command="cat .env",
+            explanation="Read env file.",
+            reads_only=True,
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: pytest.fail("run_command must not run on --dry-run"),
+    )
+
+    result = runner.invoke(cli.app, ["--dry-run", "show", "env"])
+    assert result.exit_code == 0
+    assert "not be sent to the LLM" in result.output
+
+
 def test_explain_flag_controls_flag_breakdown_output(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_basic_env(monkeypatch)
     monkeypatch.setattr(

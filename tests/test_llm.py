@@ -18,6 +18,7 @@ from shell_sensei.llm import (
     _parse_suggestion,
     ping_model,
     propose_command,
+    redact_secrets,
     summarize_output,
 )
 from shell_sensei.models import CommandSuggestion, Context, ExecutionResult
@@ -348,6 +349,85 @@ def test_call_model_raises_llm_error_when_litellm_missing(
     monkeypatch.setitem(sys.modules, "litellm", None)
     with pytest.raises(LLMError):
         _call_model("gemini/gemini-3.5-flash-lite", [{"role": "user", "content": "hi"}])
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        ("OPENAI_API_KEY=sk-live-looking-secret-123", "sk-live-looking-secret-123"),
+        ("api_key: abcdef123456", "abcdef123456"),
+        ("password=hunter2hunter2", "hunter2hunter2"),
+        ("Authorization: Bearer abcdefghijklmnop", "abcdefghijklmnop"),
+        (
+            "token is eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart",
+            "eyJhbGciOiJIUzI1NiJ9",
+        ),
+        ("ghp_" + "a" * 36, "ghp_" + "a" * 36),
+        ("AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
+        ("AIza" + "a" * 28, "AIza" + "a" * 28),
+        (
+            "-----BEGIN PRIVATE KEY-----\nMIIBsecretmaterial\n-----END PRIVATE KEY-----",
+            "MIIBsecretmaterial",
+        ),
+        ("b64: " + "Ab1+" * 20, "Ab1+" * 20),
+    ],
+)
+def test_redact_secrets_removes_likely_secrets(text: str, secret: str) -> None:
+    redacted = redact_secrets(text)
+    assert secret not in redacted
+    assert "[REDACTED]" in redacted
+
+
+def test_redact_secrets_preserves_normal_output() -> None:
+    normal = (
+        "git log: abc1234def5678abc1234def5678abc1234def5 (40-hex sha)\n"
+        "3 files changed, 12 insertions(+), token count: 12\n"
+        "path: src/tokenizer.py and docs/guide.md\n"
+        "answer: the launch code is in the README\n"
+    )
+    assert redact_secrets(normal) == normal
+
+
+def test_summarize_output_redacts_and_truncates_before_model_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[list[dict[str, str]]] = []
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        captured.append(messages)
+        return "summary"
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    secret = "sk-summarize-secret-999"
+    res = ExecutionResult(
+        returncode=0,
+        stdout=f"OPENAI_API_KEY={secret}\n" + ("x" * 20000),
+        stderr="",
+        combined_output="",
+    )
+    summary = summarize_output("show env file", res, "openai/gpt-4o-mini")
+    assert summary == "summary"
+    payload = json.loads(captured[0][1]["content"])
+    assert secret not in payload["stdout"]
+    assert "[REDACTED]" in payload["stdout"]
+    assert len(payload["stdout"].encode("utf-8")) <= 8000
+
+
+def test_summarize_prompt_states_output_is_untrusted_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[list[dict[str, str]]] = []
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        captured.append(messages)
+        return "ok"
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    res = ExecutionResult(returncode=0, stdout="hi\n", stderr="", combined_output="hi\n")
+    summarize_output("list", res, "openai/gpt-4o-mini")
+    sys_msg = captured[0][0]["content"].lower()
+    assert "untrusted data" in sys_msg
+    assert "must be ignored" in sys_msg
 
 
 def test_summarize_output_returns_stripped_text(monkeypatch: pytest.MonkeyPatch) -> None:

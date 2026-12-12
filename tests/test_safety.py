@@ -90,6 +90,30 @@ SAFETY_CASES: list[tuple[str, str, str]] = [
     ("dir C:\\Users\\dev", "safe", "win_cmd"),
     ("type README.md", "safe", "win_cmd"),
     ("tasklist", "safe", "win_cmd"),
+    # --- SAFE: false-positive guards near sensitive markers ---
+    ("cat tokenizer.py", "safe", "posix"),
+    ("grep token src/", "safe", "posix"),
+    # --- CAUTION: sensitive paths via otherwise-safe readers ---
+    ("cat .env", "caution", "posix"),
+    ("cat .env.local", "caution", "posix"),
+    ("cat ~/.ssh/id_rsa", "caution", "posix"),
+    ("ls ~/.ssh", "caution", "posix"),
+    ("head -n 5 ~/.aws/credentials", "caution", "posix"),
+    ("grep -r SECRET ~/.gnupg/", "caution", "posix"),
+    ("cat ~/.git-credentials", "caution", "posix"),
+    ("cat ~/.netrc", "caution", "posix"),
+    ("cat /etc/shadow", "caution", "posix"),
+    ("git show HEAD:.env", "caution", "posix"),
+    ("cat ~/.kube/config", "caution", "posix"),
+    ("cat ~/.docker/config.json", "caution", "posix"),
+    ("cat api_token.txt", "caution", "posix"),
+    ("ls ~/Library/Application Support/Google/Chrome/Default/", "caution", "posix"),
+    ("cat ~/Library/Keychains/login.keychain-db", "caution", "posix"),
+    ("Get-Content .env", "caution", "win_ps"),
+    # --- CAUTION: bare environment dumps ---
+    ("env", "caution", "posix"),
+    ("printenv", "caution", "posix"),
+    ("printenv OPENAI_API_KEY", "caution", "posix"),
     # --- CAUTION: sudo, redirection, substitution, eval, sh -c ---
     ("sudo ls /root", "caution", "posix"),
     ("echo hi > out.txt", "caution", "posix"),
@@ -188,6 +212,17 @@ SAFETY_CASES: list[tuple[str, str, str]] = [
     ("Remove-Item C:\\ -Recurse -Force", "blocked", "win_ps"),
     ("del /s /q C:\\", "blocked", "win_cmd"),
 ]
+
+
+def test_sensitive_flag_set_only_for_secret_bearing_commands() -> None:
+    ctx = _posix_ctx()
+    assert classify("cat .env", ctx).touches_sensitive_data is True
+    assert classify("printenv", ctx).touches_sensitive_data is True
+    assert classify("cat README.md", ctx).touches_sensitive_data is False
+    assert classify("cat tokenizer.py", ctx).touches_sensitive_data is False
+    sensitive_verdict = classify("cat ~/.ssh/id_rsa", ctx)
+    assert sensitive_verdict.level == "caution"
+    assert any("sensitive" in reason.lower() for reason in sensitive_verdict.reasons)
 
 
 @pytest.mark.parametrize(("command", "expected_level", "env_kind"), SAFETY_CASES)

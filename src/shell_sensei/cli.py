@@ -85,6 +85,7 @@ def _escalate_if_mutating(verdict: Verdict, reads_only: bool) -> Verdict:
                 *verdict.reasons,
                 "Model reports this command changes state (reads_only=False)",
             ],
+            touches_sensitive_data=verdict.touches_sensitive_data,
         )
     return verdict
 
@@ -152,6 +153,14 @@ def _process_prompt(
         print_error(f"Refusing to run blocked command ({reasons}).")
         return 2
 
+    effective_raw = raw
+    if verdict.touches_sensitive_data:
+        effective_raw = True
+        typer.echo(
+            "Note: this command may touch sensitive paths, so its output will "
+            "not be sent to the LLM for summarization (raw output only)."
+        )
+
     if dry_run:
         typer.echo("Dry-run: command not executed.")
         return 0
@@ -165,7 +174,7 @@ def _process_prompt(
         typer.echo("Command interrupted.", err=True)
         return 3
 
-    if not raw:
+    if not effective_raw:
         try:
             summary = summarize_output(prompt, result, model)
         except LLMError as exc:
