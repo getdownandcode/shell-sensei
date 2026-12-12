@@ -39,7 +39,7 @@ def test_print_banner_falls_back_to_ascii_when_encoding_narrow() -> None:
     console = Console(file=wrapper, force_terminal=False, color_system=None, width=120)
     print_banner(console=console)
     wrapper.flush()
-    rendered = raw_bytes.getvalue().decode("cp1252")
+    rendered = raw_bytes.getvalue().decode("cp1252").replace("\r\n", "\n")
     assert ASCII_FALLBACK_BANNER in rendered
 
 
