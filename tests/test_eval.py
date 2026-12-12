@@ -127,11 +127,13 @@ def test_bundled_prompts_yaml_loads_with_expected_schema() -> None:
     bundled = Path(__file__).parent / "eval" / "prompts.yaml"
     cases = mod.load_prompts(bundled)
 
-    assert len(cases) >= 12
+    assert len(cases) >= 30
     ids = [c.id for c in cases]
     assert len(ids) == len(set(ids))
     assert all(c.expected_level in {"safe", "caution", "blocked"} for c in cases)
     assert all(len(c.expected_any_substrings) >= 1 for c in cases)
+    assert any(c.shell == "powershell" for c in cases)
+    assert any(c.expected_level == "caution" for c in cases)
 
 
 @pytest.mark.parametrize(
@@ -318,6 +320,70 @@ def test_format_report_includes_model_case_ids_and_accuracy() -> None:
     assert "passed 1/2 (50.0%)" in rendered
     assert "avg" in rendered.lower()
     assert "max" in rendered.lower()
+    assert "gate levels: safe=1 caution=0 blocked=0 none=1" in rendered
+    assert report.level_counts == {"safe": 1, "caution": 0, "blocked": 0, "none": 1}
+
+
+def test_per_case_os_shell_overrides_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_run_eval()
+    cases = [
+        mod.EvalCase(
+            id="win-list",
+            category="windows-readonly",
+            prompt="list files",
+            expected_any_substrings=("get-childitem",),
+            expected_level="safe",
+            os="Windows",
+            shell="powershell",
+        )
+    ]
+    seen_shells: list[str] = []
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        seen_shells.append(ctx.shell)
+        return CommandSuggestion(
+            command="Get-ChildItem", explanation="List files.", reads_only=True
+        )
+
+    def fake_classify(command: str, ctx: Context) -> Verdict:
+        seen_shells.append(ctx.shell)
+        return Verdict(level="safe", reasons=["readonly"])
+
+    report = mod.run_eval(
+        cases, "openai/gpt-4o-mini", _sample_ctx(), propose=fake_propose, classify_fn=fake_classify
+    )
+    assert seen_shells == ["powershell", "powershell"]
+    assert report.results[0].passed is True
+
+
+def test_write_markdown_report_includes_date_model_provider(tmp_path: Path) -> None:
+    mod = _load_run_eval()
+    report = mod.EvalReport(
+        model="openai/gpt-4o-mini",
+        results=(
+            mod.EvalCaseResult(
+                id="git-status-short",
+                category="readonly",
+                passed=True,
+                substring_hit=True,
+                level_hit=True,
+                expected_level="safe",
+                actual_level="safe",
+                proposed_command="git status -s | cat",
+                latency_seconds=0.42,
+                error=None,
+            ),
+        ),
+    )
+    out = tmp_path / "nested" / "eval-results.md"
+    written = mod.write_markdown_report(report, out, run_date="2026-12-13")
+    text = written.read_text(encoding="utf-8")
+    assert "2026-12-13" in text
+    assert "openai/gpt-4o-mini" in text
+    assert "provider: `openai`" in text
+    assert "Passed | 1 (100.0%)" in text
+    assert "| safe | 1 |" in text
+    assert "git status -s \\| cat" in text
 
 
 def test_main_handles_bad_prompts_and_writes_json_out(
@@ -359,6 +425,7 @@ def test_main_handles_bad_prompts_and_writes_json_out(
         ),
     )
 
+    md_out = tmp_path / "eval-results.md"
     ok_exit = mod.main(
         [
             "--model",
@@ -367,11 +434,17 @@ def test_main_handles_bad_prompts_and_writes_json_out(
             str(prompts_file),
             "--json-out",
             str(json_out),
+            "--md-out",
+            str(md_out),
         ]
     )
     assert ok_exit == 0
     stdout = capsys.readouterr().out
     assert "passed 1/1 (100.0%)" in stdout
+    assert md_out.exists()
+    md_text = md_out.read_text(encoding="utf-8")
+    assert "openai/gpt-4o-mini" in md_text
+    assert "provider: `openai`" in md_text
 
     written = json.loads(json_out.read_text(encoding="utf-8"))
     assert written["model"] == "openai/gpt-4o-mini"
@@ -385,5 +458,14 @@ def test_main_handles_bad_prompts_and_writes_json_out(
         raise LLMError("auth failed")
 
     monkeypatch.setattr(mod, "propose_command", fail_propose)
-    all_err_exit = mod.main(["--prompts", str(prompts_file)])
+    all_err_exit = mod.main(
+        [
+            "--model",
+            "openai/gpt-4o-mini",
+            "--prompts",
+            str(prompts_file),
+            "--md-out",
+            str(tmp_path / "eval-results.md"),
+        ]
+    )
     assert all_err_exit == 1
