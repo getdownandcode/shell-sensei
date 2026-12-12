@@ -7,8 +7,17 @@ from pathlib import Path
 
 import pytest
 
-from shell_sensei.config import ConfigError, config_path, ensure_config, load_config, save_config
-from shell_sensei.models import DEFAULT_MODEL, AppConfig
+from shell_sensei.config import (
+    SUGGESTED_MODELS,
+    ConfigError,
+    config_path,
+    detect_provider_from_env,
+    ensure_config,
+    load_config,
+    resolve_model,
+    save_config,
+)
+from shell_sensei.models import AppConfig
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -22,11 +31,11 @@ def test_config_path_ends_with_expected_location() -> None:
     assert path.parent.name == "shell-sensei"
 
 
-def test_load_config_missing_file_returns_default(tmp_path: Path) -> None:
+def test_load_config_missing_file_returns_no_model(tmp_path: Path) -> None:
     missing = tmp_path / "missing" / "config.toml"
     cfg = load_config(missing)
-    assert cfg == AppConfig(model=DEFAULT_MODEL)
-    assert cfg.model == "gemini/gemini-3.5-flash-lite"
+    assert cfg == AppConfig(model=None)
+    assert cfg.model is None
 
 
 def test_save_and_load_roundtrip_custom_model(tmp_path: Path) -> None:
@@ -103,14 +112,86 @@ def test_load_config_os_error_raises_config_error(tmp_path: Path) -> None:
     assert str(directory_path) in str(exc_info.value)
 
 
-def test_ensure_config_creates_default_then_preserves_existing(tmp_path: Path) -> None:
+def test_ensure_config_missing_returns_no_model_without_writing(tmp_path: Path) -> None:
     target = tmp_path / "shell-sensei" / "config.toml"
     assert not target.exists()
 
     created = ensure_config(target)
-    assert created.model == DEFAULT_MODEL
-    assert target.exists()
+    assert created.model is None
+    assert not target.exists()
 
-    save_config(AppConfig(model="anthropic/claude-3-5-sonnet"), target)
+    save_config(AppConfig(model="anthropic/claude-haiku-4-5"), target)
     reloaded = ensure_config(target)
-    assert reloaded.model == "anthropic/claude-3-5-sonnet"
+    assert reloaded.model == "anthropic/claude-haiku-4-5"
+
+
+def test_save_config_without_model_raises(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError):
+        save_config(AppConfig(model=None), tmp_path / "config.toml")
+
+
+@pytest.mark.parametrize(
+    ("flag", "saved", "environ", "expected_model", "expected_source"),
+    [
+        (
+            "openai/gpt-4o-mini",
+            "gemini/gemini-2.5-flash",
+            {"ANTHROPIC_API_KEY": "x"},
+            "openai/gpt-4o-mini",
+            "flag",
+        ),
+        (
+            None,
+            "anthropic/claude-haiku-4-5",
+            {"OPENAI_API_KEY": "x"},
+            "anthropic/claude-haiku-4-5",
+            "config",
+        ),
+        (
+            None,
+            None,
+            {"OPENAI_API_KEY": "x", "GEMINI_API_KEY": "y"},
+            SUGGESTED_MODELS["gemini"],
+            "env",
+        ),
+        (None, None, {"OPENAI_API_KEY": "x"}, SUGGESTED_MODELS["openai"], "env"),
+        (None, None, {"ANTHROPIC_API_KEY": "x"}, SUGGESTED_MODELS["anthropic"], "env"),
+        (None, None, {"GROQ_API_KEY": "x"}, SUGGESTED_MODELS["groq"], "env"),
+        (None, None, {"GOOGLE_API_KEY": "x"}, SUGGESTED_MODELS["gemini"], "env"),
+        (
+            None,
+            None,
+            {"OPENAI_API_KEY": "   ", "ANTHROPIC_API_KEY": "z"},
+            SUGGESTED_MODELS["anthropic"],
+            "env",
+        ),
+    ],
+)
+def test_resolve_model_order(
+    flag: str | None,
+    saved: str | None,
+    environ: dict[str, str],
+    expected_model: str,
+    expected_source: str,
+) -> None:
+    resolved = resolve_model(flag, AppConfig(model=saved), environ=environ)
+    assert resolved is not None
+    assert resolved.model == expected_model
+    assert resolved.source == expected_source
+
+
+def test_resolve_model_none_without_any_source() -> None:
+    assert resolve_model(None, AppConfig(model=None), environ={}) is None
+    assert detect_provider_from_env({}) is None
+
+
+def test_resolve_model_blank_flag_raises() -> None:
+    with pytest.raises(ValueError):
+        resolve_model("   ", AppConfig(model="openai/gpt-4o-mini"), environ={})
+
+
+def test_detect_provider_from_env_first_found_wins() -> None:
+    assert detect_provider_from_env({"GROQ_API_KEY": "g", "OPENAI_API_KEY": "o"}) == (
+        "openai",
+        "OPENAI_API_KEY",
+    )

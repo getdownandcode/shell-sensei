@@ -11,9 +11,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from shell_sensei.config import AUTO_DETECT_ENV_VARS, ConfigError, load_config, resolve_model
 from shell_sensei.context import detect_context
 from shell_sensei.llm import LLMError, propose_command
-from shell_sensei.models import AppConfig, CommandSuggestion, Context, Verdict
+from shell_sensei.models import CommandSuggestion, Context, Verdict
 from shell_sensei.safety import classify
 
 _VALID_LEVELS: frozenset[str] = frozenset({"safe", "caution", "blocked"})
@@ -277,8 +278,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--model",
-        default=AppConfig().model,
-        help="Provider/model identifier (default: configured AppConfig default).",
+        default=None,
+        help="Provider/model identifier (default: saved config, then env-var auto-detection).",
     )
     parser.add_argument(
         "--prompts",
@@ -305,8 +306,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    try:
+        saved_config = load_config()
+    except ConfigError:
+        saved_config = None
+    try:
+        resolved = resolve_model(args.model, saved_config)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if resolved is None:
+        print(
+            "Error: No model selected. Pass --model <provider/model>, run "
+            f"`sensei config`, or set one of {', '.join(AUTO_DETECT_ENV_VARS)}.",
+            file=sys.stderr,
+        )
+        return 1
+
     ctx = detect_context()
-    report = run_eval(cases, args.model, ctx)
+    report = run_eval(cases, resolved.model, ctx)
     print(format_report(report))
 
     if args.json_out is not None:

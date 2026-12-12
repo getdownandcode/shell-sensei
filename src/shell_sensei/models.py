@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
-
-DEFAULT_MODEL = "gemini/gemini-3.5-flash-lite"
 
 
 class Context(BaseModel):
@@ -33,6 +31,7 @@ class Verdict(BaseModel):
 
     level: Literal["safe", "caution", "blocked"]
     reasons: list[str] = Field(default_factory=list)
+    touches_sensitive_data: bool = False
 
 
 class ExecutionResult(BaseModel):
@@ -48,14 +47,22 @@ class ExecutionResult(BaseModel):
 
 
 class AppConfig(BaseModel):
-    """Non-secret configuration persisted to TOML; API keys stay in environment variables."""
+    """Non-secret configuration persisted to TOML; API keys stay in environment variables.
 
-    model: str = Field(default=DEFAULT_MODEL, min_length=1)
+    ``model`` is None when the user has not saved one and no provider has been
+    selected yet; resolution then falls back to env-var auto-detection.
+    """
 
-    @field_validator("model")
+    model: str | None = None
+
+    @field_validator("model", mode="before")
     @classmethod
-    def _validate_non_blank_model(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("model must not be empty")
-        return stripped
+    def _validate_model(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError("model must not be empty")
+            return stripped
+        return value

@@ -35,10 +35,10 @@ def _sample_ctx(shell: str = "zsh") -> Context:
 def _patch_basic_env(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    model: str = "gemini/gemini-3.5-flash-lite",
+    model: str | None = "gemini/gemini-3.5-flash-lite",
     shell: str = "zsh",
 ) -> None:
-    monkeypatch.setattr(cli, "ensure_config", lambda: AppConfig(model=model))
+    monkeypatch.setattr(cli, "load_config", lambda *a, **kw: AppConfig(model=model))
     monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell=shell))
 
 
@@ -156,11 +156,76 @@ def test_model_override_passed_to_propose_and_summarize(
     assert seen_models == ["anthropic/claude-3-5-sonnet", "anthropic/claude-3-5-sonnet"]
 
 
-def test_ensure_config_error_exits_one(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail_config() -> AppConfig:
+def test_no_model_and_no_env_key_exits_one_with_guidance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch, model=None)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: pytest.fail("propose must not run without a resolved model"),
+    )
+
+    result = runner.invoke(cli.app, ["list", "files"])
+    assert result.exit_code == 1
+    assert "GEMINI_API_KEY" in result.output
+    assert "OPENAI_API_KEY" in result.output
+    assert "sensei config" in result.output
+
+
+def test_env_autodetect_uses_suggested_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch, model=None)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-real")
+    seen_models: list[str] = []
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        seen_models.append(model)
+        return CommandSuggestion(command="pwd", explanation="Print cwd.", reads_only=True)
+
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(
+            returncode=0, stdout="/tmp\n", stderr="", combined_output="/tmp\n"
+        ),
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "In /tmp.")
+
+    result = runner.invoke(cli.app, ["where", "am", "i"])
+    assert result.exit_code == 0
+    assert seen_models == ["openai/gpt-4o-mini"]
+
+
+def test_saved_config_wins_over_env_autodetect(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch, model="anthropic/claude-haiku-4-5")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-real")
+    seen_models: list[str] = []
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        seen_models.append(model)
+        return CommandSuggestion(command="pwd", explanation="Print cwd.", reads_only=True)
+
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(
+            returncode=0, stdout="/tmp\n", stderr="", combined_output="/tmp\n"
+        ),
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "In /tmp.")
+
+    result = runner.invoke(cli.app, ["where", "am", "i"])
+    assert result.exit_code == 0
+    assert seen_models == ["anthropic/claude-haiku-4-5"]
+
+
+def test_config_error_exits_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_config(*a: object, **kw: object) -> AppConfig:
         raise ConfigError("Broken TOML")
 
-    monkeypatch.setattr(cli, "ensure_config", fail_config)
+    monkeypatch.setattr(cli, "load_config", fail_config)
     monkeypatch.setattr(
         cli,
         "propose_command",
@@ -573,7 +638,7 @@ def test_config_show_prints_path_model_hint_and_doctor_and_hides_secret(
     monkeypatch.setenv("OPENAI_API_KEY", sentinel)
     fake_path = tmp_path / "custom" / "config.toml"
 
-    monkeypatch.setattr(cli, "load_config", lambda: AppConfig(model="openai/gpt-4o-mini"))
+    monkeypatch.setattr(cli, "load_config", lambda *a, **kw: AppConfig(model="openai/gpt-4o-mini"))
     monkeypatch.setattr(cli, "config_path", lambda: fake_path)
     monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
 
@@ -593,7 +658,9 @@ def test_config_model_flag_validates_and_saves(
     saved: list[AppConfig] = []
     fake_path = tmp_path / "config.toml"
 
-    monkeypatch.setattr(cli, "load_config", lambda: AppConfig(model="gemini/gemini-3.5-flash-lite"))
+    monkeypatch.setattr(
+        cli, "load_config", lambda *a, **kw: AppConfig(model="gemini/gemini-3.5-flash-lite")
+    )
     monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="bash"))
     monkeypatch.setattr(cli, "config_path", lambda: fake_path)
 
@@ -626,7 +693,7 @@ def test_config_interactive_prompts_validates_and_saves(
     saved: list[AppConfig] = []
     fake_path = tmp_path / "config.toml"
 
-    monkeypatch.setattr(cli, "load_config", lambda: AppConfig(model="openai/gpt-4o-mini"))
+    monkeypatch.setattr(cli, "load_config", lambda *a, **kw: AppConfig(model="openai/gpt-4o-mini"))
     monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
     monkeypatch.setattr(cli, "config_path", lambda: fake_path)
 
@@ -697,7 +764,7 @@ def test_config_show_error_and_doctor_edge_cases(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    def fail_load() -> AppConfig:
+    def fail_load(*a: object, **kw: object) -> AppConfig:
         raise ConfigError("Corrupt config")
 
     monkeypatch.setattr(cli, "load_config", fail_load)

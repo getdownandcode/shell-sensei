@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 from pydantic import ValidationError
@@ -41,6 +42,19 @@ class LLMError(RuntimeError):
     """Raised when an LLM request fails or returns unusable output."""
 
 
+def _scrub_env_secrets(text: str) -> str:
+    """Remove any env-var secret value echoed into an exception message."""
+    scrubbed = text
+    for key, value in os.environ.items():
+        if (
+            len(value) >= 6
+            and value in scrubbed
+            and any(marker in key for marker in ("API_KEY", "TOKEN", "SECRET", "PASSWORD"))
+        ):
+            scrubbed = scrubbed.replace(value, "[REDACTED]")
+    return scrubbed
+
+
 def _friendly_error_message(exc: Exception, model: str) -> str:
     """Map provider/network exceptions to concise, actionable messages without leaking keys."""
     combined = f"{type(exc).__name__} {exc}".lower()
@@ -55,16 +69,54 @@ def _friendly_error_message(exc: Exception, model: str) -> str:
             "never put keys in config."
         )
 
-    if any(token in combined for token in ("rate", "429", "quota")):
+    if any(
+        token in combined
+        for token in ("rate", "429", "quota", "too many requests", "resource_exhausted", "capacity")
+    ):
         return f"LLM request was rate-limited or exceeded quota for '{model}'. Try again shortly."
 
     if any(token in combined for token in ("timeout", "timed out")):
         return f"LLM request timed out for '{model}'. Check connectivity and try again."
 
-    if "model" in combined and any(token in combined for token in ("not found", "404", "invalid")):
+    if any(
+        token in combined
+        for token in (
+            "connection",
+            "network",
+            "dns",
+            "name or service",
+            "name resolution",
+            "unreachable",
+            "reset by peer",
+            "failed to establish",
+            "service unavailable",
+            "bad gateway",
+            "overloaded",
+            "503",
+            "502",
+        )
+    ):
+        return (
+            f"Network error contacting the provider for '{model}'. "
+            "Check your connectivity and try again."
+        )
+
+    if "model" in combined and any(
+        token in combined
+        for token in (
+            "not found",
+            "404",
+            "invalid",
+            "does not exist",
+            "unknown model",
+            "unsupported",
+            "not supported",
+            "no such model",
+        )
+    ):
         return f"Model '{model}' was not found or is invalid. Check your configured model name."
 
-    detail = str(exc).strip() or type(exc).__name__
+    detail = _scrub_env_secrets(str(exc).strip() or type(exc).__name__)
     if len(detail) > _MAX_GENERIC_ERROR_CHARS:
         detail = f"{detail[: _MAX_GENERIC_ERROR_CHARS - 3]}..."
     return f"LLM request failed: {detail}"

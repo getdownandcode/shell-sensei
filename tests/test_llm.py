@@ -251,6 +251,31 @@ def test_propose_command_does_not_retry_transport_or_auth_errors(
             "foo/bar",
             ["foo/bar", "not found"],
         ),
+        (
+            RuntimeError("Model foo/bar does not exist"),
+            "foo/bar",
+            ["foo/bar", "not found or is invalid"],
+        ),
+        (
+            RuntimeError("unknown model: groq/llama-3.3-70b"),
+            "groq/llama-3.3-70b",
+            ["not found or is invalid"],
+        ),
+        (
+            ConnectionError("Failed to establish a new connection: Connection refused"),
+            "openai/gpt-4o-mini",
+            ["Network error", "connectivity"],
+        ),
+        (
+            RuntimeError("Name or service not known (DNS lookup failed)"),
+            "openai/gpt-4o-mini",
+            ["Network error"],
+        ),
+        (
+            RuntimeError("503 Service Unavailable from provider"),
+            "openai/gpt-4o-mini",
+            ["Network error"],
+        ),
     ],
 )
 def test_friendly_error_message_known_categories(
@@ -260,6 +285,18 @@ def test_friendly_error_message_known_categories(
     lowered = msg.lower()
     for part in expected_substrings:
         assert part.lower() in lowered
+
+
+def test_friendly_error_message_scrubs_env_secret_from_generic_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "sk-sentinel-secret-value-4242"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    msg = _friendly_error_message(
+        RuntimeError(f"boom near {secret} happened"), "openai/gpt-4o-mini"
+    )
+    assert secret not in msg
+    assert "[REDACTED]" in msg
 
 
 def test_friendly_error_message_generic_truncates_long_exception() -> None:

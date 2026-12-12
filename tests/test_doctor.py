@@ -306,3 +306,48 @@ def test_key_setup_hint_unknown_or_bare_model_never_invents_env_var(
     assert "environment variable" in hint.lower()
     assert "config" in hint.lower()
     assert "sensei doctor" in hint
+
+
+def test_run_doctor_autodetects_provider_from_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_all_api_keys(monkeypatch)
+    _mock_context(monkeypatch)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-test-secret")
+
+    cfg_path = tmp_path / "config.toml"  # intentionally not saved: no saved model
+    pinged: list[str] = []
+    report = run_doctor(cfg_path, ping=lambda model: pinged.append(model))
+
+    assert report.model == "groq/openai/gpt-oss-20b"
+    assert report.model_source == "env"
+    assert pinged == ["groq/openai/gpt-oss-20b"]
+    assert report.ok is True
+    api_check = report.checks[1]
+    assert "auto-detected" in api_check.detail
+    assert "GROQ_API_KEY is set" in api_check.detail
+    assert "gsk-test-secret" not in api_check.detail
+
+
+def test_run_doctor_no_saved_model_and_no_env_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_all_api_keys(monkeypatch)
+    _mock_context(monkeypatch)
+
+    ping_called = False
+
+    def fail_if_called(model: str) -> None:
+        nonlocal ping_called
+        ping_called = True
+
+    report = run_doctor(tmp_path / "config.toml", ping=fail_if_called)
+
+    assert report.model is None
+    assert report.model_source is None
+    assert ping_called is False
+    assert report.ok is False
+    assert report.checks[1].status == "error"
+    assert "GEMINI_API_KEY" in report.checks[1].detail
+    assert "sensei config" in report.checks[1].detail
+    assert report.checks[2].status == "warn"

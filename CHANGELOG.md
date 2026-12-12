@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Removed the hard-coded Gemini default model. Model resolution is now `--model` flag, then saved config, then auto-detection from provider API-key env vars (`GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GROQ_API_KEY`; first found wins), otherwise a clear setup message with exit code 1.
+- `sensei doctor` reports which provider/model was resolved and why (flag, saved config, or env auto-detection), not just the saved config value.
+- Friendly one-line errors now also cover network/DNS/503 failures and bad-model phrasings such as "does not exist"/"unknown model", and generic error details scrub env-secret values.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added

@@ -10,7 +10,14 @@ from pydantic import ValidationError
 from typer.core import TyperGroup
 
 from shell_sensei import __version__
-from shell_sensei.config import ConfigError, config_path, ensure_config, load_config, save_config
+from shell_sensei.config import (
+    AUTO_DETECT_ENV_VARS,
+    ConfigError,
+    config_path,
+    load_config,
+    resolve_model,
+    save_config,
+)
 from shell_sensei.context import detect_context
 from shell_sensei.doctor import (
     api_key_envs_for_model,
@@ -82,28 +89,35 @@ def _escalate_if_mutating(verdict: Verdict, reads_only: bool) -> Verdict:
     return verdict
 
 
-def _resolve_model(model_opt: str | None, default_model: str) -> str:
-    """Return a validated model override or fall back to the configured default."""
-    if model_opt is None:
-        return default_model
-    resolved = model_opt.strip()
-    if not resolved:
-        print_error("Model name must not be empty.")
-        raise typer.Exit(code=1)
-    return resolved
+def _no_model_message() -> str:
+    """Explain how to select a model when flag, config, and env detection all miss."""
+    return (
+        "No model configured and no provider API key found in the environment.\n"
+        f"Set one of {', '.join(AUTO_DETECT_ENV_VARS)} in your shell, "
+        "or save a model with: sensei config --model <provider/model>\n"
+        "Then verify with: sensei doctor"
+    )
 
 
 def _start_session(model_opt: str | None) -> str:
     """Load config, resolve the active model, and print the startup banner once."""
     try:
-        cfg = ensure_config()
+        cfg = load_config(config_path())
     except ConfigError as exc:
         print_error(str(exc))
         raise typer.Exit(code=1) from exc
 
-    resolved_model = _resolve_model(model_opt, cfg.model)
+    try:
+        resolved = resolve_model(model_opt, cfg)
+    except ValueError as exc:
+        print_error(str(exc) + ".")
+        raise typer.Exit(code=1) from exc
+    if resolved is None:
+        print_error(_no_model_message())
+        raise typer.Exit(code=1)
+
     print_banner()
-    return resolved_model
+    return resolved.model
 
 
 def _process_prompt(
@@ -239,8 +253,12 @@ def _save_validated_model(value: str) -> None:
         print_error(str(exc))
         raise typer.Exit(code=1) from exc
 
-    typer.echo(f"Saved model '{validated.model}' to {saved_path}")
-    typer.echo(key_setup_hint(validated.model, detect_context().shell))
+    model_str = validated.model
+    if model_str is None:  # AppConfig(model=<str>) above guarantees a value; stay type-safe.
+        print_error("Invalid model: model must not be empty")
+        raise typer.Exit(code=1)
+    typer.echo(f"Saved model '{model_str}' to {saved_path}")
+    typer.echo(key_setup_hint(model_str, detect_context().shell))
     typer.echo("Test your setup with: sensei doctor")
 
 
@@ -273,7 +291,9 @@ def main_callback(
         None,
         "--model",
         "-m",
-        help="Override the configured provider/model for this request.",
+        help=(
+            "Override model selection (--model > saved config > env auto-detect) for this request."
+        ),
     ),
     interactive: bool = typer.Option(
         False,
@@ -332,7 +352,15 @@ def doctor() -> None:
     if report.config is not None:
         api_key_check = next((check for check in report.checks if check.name == "api_key"), None)
         if api_key_check is not None and api_key_check.status != "ok":
-            typer.echo(key_setup_hint(report.config.model, detect_context().shell))
+            hint_model = report.model or report.config.model
+            if hint_model is not None:
+                typer.echo(key_setup_hint(hint_model, detect_context().shell))
+            else:
+                typer.echo(
+                    "Set one of "
+                    f"{', '.join(AUTO_DETECT_ENV_VARS)}, "
+                    "or run: sensei config --model <provider/model>"
+                )
     raise typer.Exit(code=0 if report.ok else 1)
 
 
@@ -357,13 +385,21 @@ def config(
 
     if show:
         try:
-            current = load_config()
+            current = load_config(config_path())
         except ConfigError as exc:
             print_error(str(exc))
             raise typer.Exit(code=1) from exc
         typer.echo(f"Config path: {config_path()}")
-        typer.echo(f"Model: {current.model}")
-        typer.echo(key_setup_hint(current.model, detect_context().shell))
+        typer.echo(f"Model: {current.model or '(none saved - auto-detects from env vars)'}")
+        resolved = resolve_model(config=current)
+        if resolved is not None:
+            typer.echo(f"Active model: {resolved.model} (source: {resolved.source})")
+            typer.echo(key_setup_hint(resolved.model, detect_context().shell))
+        else:
+            typer.echo(
+                "No provider API key env var found. Set one of "
+                f"{', '.join(AUTO_DETECT_ENV_VARS)}, or run: sensei config --model <provider/model>"
+            )
         typer.echo("Test your setup with: sensei doctor")
         raise typer.Exit(code=0)
 
@@ -372,18 +408,25 @@ def config(
         raise typer.Exit(code=0)
 
     try:
-        current = load_config()
+        current = load_config(config_path())
     except ConfigError as exc:
         print_error(str(exc))
         raise typer.Exit(code=1) from exc
 
-    typer.echo(f"Current config ({config_path()}): model={current.model}")
-    value = str(
-        typer.prompt(
-            "Model (provider/model, e.g. gemini/gemini-3.5-flash-lite or openai/gpt-4o-mini)",
-            default=current.model,
+    typer.echo(f"Current config ({config_path()}): model={current.model or '(none saved)'}")
+    if current.model is not None:
+        value = str(
+            typer.prompt(
+                "Model (provider/model, e.g. gemini/gemini-2.5-flash or openai/gpt-4o-mini)",
+                default=current.model,
+            )
         )
-    )
+    else:
+        value = str(
+            typer.prompt(
+                "Model (provider/model, e.g. gemini/gemini-2.5-flash or openai/gpt-4o-mini)"
+            )
+        )
     _save_validated_model(value)
     raise typer.Exit(code=0)
 
