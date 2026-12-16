@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Allow redirecting output to `/dev/null` (e.g. `cmd > /dev/null 2>&1`) as a caution instead of blocking it as a system-path write; real device paths such as `/dev/sda` remain blocked.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

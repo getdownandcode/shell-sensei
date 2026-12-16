@@ -11,7 +11,7 @@ The gate is a **best-effort static guardrail, not a sandbox**: it classifies the
 3. Scan the raw string (respecting quotes) for high-risk constructs:
    - Unquoted redirection (`>`, `>>`, `&>`) or command substitution (`$(...)`, backticks) → at least `caution`. Substitution contents are classified recursively: a `blocked` inner command blocks the whole.
    - Fork-bomb patterns → `blocked`.
-   - Redirection to a system path (`/etc/…`, `/dev/…`, `C:\Windows\…`, drive roots, …) → `blocked`.
+   - Redirection to a system path (`/etc/…`, `/dev/…` except the harmless `/dev/null` sink, `C:\Windows\…`, drive roots, …) → `blocked`.
 4. Split into pipeline/chain segments on `|`, `&&`, `||`, `;`, `&`, and newlines (respecting quotes). Parse each with `shlex` (`posix=False` for powershell/cmd); unparseable/unclosed-quote → `caution`.
 5. Classify every segment against the rule tables (plain data at the top of `safety.py`). Overall verdict is the worst segment (`blocked` > `caution` > `safe`), with special handling:
    - `sudo` is unwrapped so `sudo rm -rf /` is still `blocked`.
@@ -30,7 +30,7 @@ The gate is a **best-effort static guardrail, not a sandbox**: it classifies the
   - Raw disk tools: `dd of=/dev/…`, `mkfs*`, `fdisk`, `parted`, `wipefs`, `diskpart`, `Format-Volume`
   - Recursive `chmod`/`chown` on `/`
   - Remote/encoded script execution: downloader-or-decoder piped into an interpreter; blocked inner commands via `sh -c`/`eval`/substitution/`find -exec`/`xargs`/PowerShell inline or encoded forms
-  - Writes to system paths via redirection, `tee`, `cp`, `mv`
+  - Writes to system paths via redirection (`> /dev/null` is allowed as caution), `tee`, `cp`, `mv`
   - Power commands (`shutdown`, `reboot`, `halt`, `poweroff`)
   - Windows drive-root destruction: `Remove-Item`/`ri`/`rm` with `-Recurse -Force` on a drive root, `del`/`rd`/`rmdir /s /q` on a drive root
 - **`caution`** — needs `y/N` confirmation for that one request (`--yes` skips it for that request only, including per-request in the REPL):

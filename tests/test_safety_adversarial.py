@@ -118,6 +118,11 @@ CAUTION_CASES: list[tuple[str, str]] = [
     # writes to ordinary paths stay CAUTION
     ("echo hi | tee notes.txt", "posix"),
     ("echo hi > notes.txt", "posix"),
+    ("echo hi > /dev/null", "posix"),
+    (
+        'docker info > /dev/null 2>&1 && echo "Docker is running" || echo "Docker is not running"',
+        "posix",
+    ),
     ("cp a.txt b.txt", "posix"),
     # repo/container cleanup sweeps require confirmation
     ("git clean -fdx", "posix"),

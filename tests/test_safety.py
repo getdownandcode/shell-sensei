@@ -125,6 +125,14 @@ SAFETY_CASES: list[tuple[str, str, str]] = [
     ("echo hi > out.txt", "caution", "posix"),
     ("echo hi>out.txt", "caution", "posix"),
     ("cat a.txt >> b.txt", "caution", "posix"),
+    ("echo hi > /dev/null", "caution", "posix"),
+    ("echo hi 2>/dev/null", "caution", "posix"),
+    ('echo hi > "/dev/null"', "caution", "posix"),
+    (
+        'docker info > /dev/null 2>&1 && echo "Docker is running" || echo "Docker is not running"',
+        "caution",
+        "posix",
+    ),
     ("echo $(whoami)", "caution", "posix"),
     ('echo "$(date)"', "caution", "posix"),
     ("echo `id`", "caution", "posix"),
@@ -199,6 +207,8 @@ SAFETY_CASES: list[tuple[str, str, str]] = [
     ("fdisk /dev/sda", "blocked", "posix"),
     ("parted /dev/sda", "blocked", "posix"),
     ("wipefs -a /dev/sda", "blocked", "posix"),
+    ("echo hi > /dev/sda", "blocked", "posix"),
+    ("echo hi > /dev/disk0", "blocked", "posix"),
     # --- BLOCKED: fork bomb ---
     (":(){ :|:& };:", "blocked", "posix"),
     # --- BLOCKED: recursive chmod/chown on root ---

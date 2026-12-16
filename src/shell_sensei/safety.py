@@ -270,6 +270,9 @@ BLOCKED_CHMOD_CHOWN_TARGETS: frozenset[str] = frozenset({"/", "/*"})
 
 SYSTEM_WRITE_PREFIXES: tuple[str, ...] = (*BLOCKED_SYSTEM_PREFIXES, "/dev/")
 
+# Redirecting to these sinks discards output without modifying a device or file.
+SAFE_WRITE_SINKS: frozenset[str] = frozenset({"/dev/null"})
+
 BLOCKED_PIPE_DOWNLOADERS: frozenset[str] = frozenset({"curl", "wget"})
 BLOCKED_PIPE_INTERPRETERS: frozenset[str] = frozenset(
     {
@@ -501,6 +504,11 @@ def _normalize_rm_target(target: str) -> str:
     return lower.rstrip("/") or "/"
 
 
+def _normalize_write_target(path: str) -> str:
+    """Lowercase and collapse slash variants for write-target comparisons."""
+    return re.sub(r"/+", "/", path.strip().strip("\"'").replace("\\", "/").lower())
+
+
 def _is_system_write_target(path: str) -> bool:
     """Return True for write destinations that overwriting would damage the system."""
     norm = path.strip().strip("\"'").lower()
@@ -508,7 +516,7 @@ def _is_system_write_target(path: str) -> bool:
         return False
     if WINDOWS_DRIVE_ROOT_RE.match(norm):
         return True
-    collapsed = re.sub(r"/+", "/", norm.replace("\\", "/"))
+    collapsed = _normalize_write_target(path)
     if collapsed in BLOCKED_RM_TARGETS:
         return True
     if any(collapsed.startswith(prefix) for prefix in SYSTEM_WRITE_PREFIXES):
@@ -1035,9 +1043,11 @@ def classify(command: str, ctx: Context) -> Verdict:
                     touches_sensitive_data=sensitive,
                 )
 
-    # Redirection into a system path overwrites system files.
+    # Redirection into a system path overwrites system files; /dev/null is a harmless sink.
     for target in _redirect_targets(stripped):
-        if _is_system_write_target(target):
+        if _normalize_write_target(target) not in SAFE_WRITE_SINKS and _is_system_write_target(
+            target
+        ):
             return Verdict(
                 level="blocked",
                 reasons=[f"Blocked redirection to system path '{target}'"],
