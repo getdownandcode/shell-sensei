@@ -242,6 +242,58 @@ def test_scanner_preserves_quoted_redirect_and_nested_substitution_edges() -> No
     assert classify("echo hi > /dev/sda", ctx).level == "blocked"
 
 
+def test_decomposed_segment_rules_preserve_sudo_and_fallback_reasons() -> None:
+    ctx = _posix_ctx()
+    assert classify("sudo git status", ctx).reasons == [
+        "Uses sudo (elevated privileges)",
+        "Read-only git status",
+    ]
+    assert classify("sudo python --version", ctx).reasons == [
+        "Uses sudo (elevated privileges)",
+        "Version check for python",
+    ]
+    assert classify("sudo rm note.txt", ctx).reasons == [
+        "Uses sudo (elevated privileges)",
+        "Uses rm (deletes files)",
+    ]
+    assert classify("sudo eval 'ls'", ctx).reasons == [
+        "Uses sudo (elevated privileges)",
+        "Executes evaluated string via eval",
+    ]
+    assert classify("cp a.txt b.txt", ctx).reasons == ["Command 'cp' requires confirmation"]
+    assert classify("pip install requests", ctx).reasons == ["Package modification via pip"]
+    assert classify("powershell", ctx).reasons == [
+        "Command 'powershell' is not on the safe allowlist"
+    ]
+
+
+def test_version_check_matrix_for_allowlisted_tools() -> None:
+    ctx = _posix_ctx()
+    tools = (
+        "python",
+        "python3",
+        "node",
+        "npm",
+        "uv",
+        "pip",
+        "pip3",
+        "git",
+        "docker",
+        "code",
+        "go",
+        "rustc",
+        "cargo",
+        "ruff",
+        "mypy",
+        "pytest",
+    )
+    for tool in tools:
+        for flag in ("--version", "-V", "-v"):
+            verdict = classify(f"{tool} {flag}", ctx)
+            assert verdict.level == "safe", (tool, flag, verdict.reasons)
+            assert verdict.reasons == [f"Version check for {tool}"]
+
+
 def test_sensitive_flag_set_only_for_secret_bearing_commands() -> None:
     ctx = _posix_ctx()
     assert classify("cat .env", ctx).touches_sensitive_data is True

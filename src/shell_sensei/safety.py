@@ -801,19 +801,19 @@ def _classify_find(tokens: list[str], ctx: Context) -> Verdict:
     return Verdict(level="safe", reasons=["Read-only find query"])
 
 
-def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
-    if not tokens:
-        return Verdict(level="caution", reasons=["Empty command segment"])
+def _apply_sudo_prefix(verdict: Verdict, reasons: list[str], min_level: RiskLevel) -> Verdict:
+    """Combine a sub-classifier result with any leading sudo reason and level."""
+    return Verdict(level=_worst_level(min_level, verdict.level), reasons=reasons + verdict.reasons)
 
-    unwrapped, had_sudo = _strip_sudo(tokens)
-    reasons: list[str] = ["Uses sudo (elevated privileges)"] if had_sudo else []
-    min_level: RiskLevel = "caution" if had_sudo else "safe"
 
-    if not unwrapped:
-        return Verdict(level="caution", reasons=reasons or ["Incomplete sudo command"])
-
-    cmd = _base_command_name(unwrapped[0])
-
+def _classify_destructive_segment(
+    cmd: str,
+    unwrapped: list[str],
+    ctx: Context,
+    reasons: list[str],
+    min_level: RiskLevel,
+) -> Verdict | None:
+    """Classify destructive filesystem and device commands; None falls through."""
     if cmd in BLOCKED_COMMANDS or cmd.startswith(BLOCKED_COMMAND_PREFIXES):
         return Verdict(level="blocked", reasons=[f"Blocked dangerous command '{cmd}'"])
 
@@ -821,12 +821,12 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
     # the POSIX rm rules (or to "unknown command").
     if ctx.shell.lower() in ("powershell", "cmd") and cmd in ("ri", "rm", "rd", "rmdir"):
         canonical = "remove-item" if cmd in ("ri", "rm") else cmd
-        v = _classify_windows_delete(canonical, unwrapped)
-        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+        return _apply_sudo_prefix(
+            _classify_windows_delete(canonical, unwrapped), reasons, min_level
+        )
 
     if cmd == "rm":
-        v = _classify_rm(unwrapped)
-        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+        return _apply_sudo_prefix(_classify_rm(unwrapped), reasons, min_level)
 
     if cmd == "dd":
         if any(t.lower().startswith("of=/dev/") or t.lower() == "of=/dev" for t in unwrapped[1:]):
@@ -834,12 +834,10 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
         return Verdict(level="caution", reasons=[*reasons, "Uses dd"])
 
     if cmd in ("chmod", "chown"):
-        v = _classify_chmod_chown(cmd, unwrapped)
-        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+        return _apply_sudo_prefix(_classify_chmod_chown(cmd, unwrapped), reasons, min_level)
 
     if cmd in ("remove-item", "del", "erase", "rd", "rmdir"):
-        v = _classify_windows_delete(cmd, unwrapped)
-        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+        return _apply_sudo_prefix(_classify_windows_delete(cmd, unwrapped), reasons, min_level)
 
     if cmd in ("cp", "mv"):
         operands = [t for t in unwrapped[1:] if not t.startswith("-")]
@@ -856,6 +854,37 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
             return Verdict(level="blocked", reasons=["Blocked tee writing to a system path"])
         return Verdict(level="caution", reasons=[*reasons, "Writes output via tee"])
 
+    return None
+
+
+def _classify_powershell_segment(
+    cmd: str, unwrapped: list[str], ctx: Context, reasons: list[str]
+) -> Verdict | None:
+    """Classify inline PowerShell commands, returning None when no inline flag is used."""
+    lower_args = [t.lower() for t in unwrapped[1:]]
+    inline_idx = next((i for i, t in enumerate(lower_args) if t in POWERSHELL_INLINE_FLAGS), None)
+    if inline_idx is None:
+        return None
+    flag = lower_args[inline_idx]
+    script_idx = inline_idx + 2  # +1 for the command name, +1 past the flag
+    script = unwrapped[script_idx] if script_idx < len(unwrapped) else ""
+    if flag == "-encodedcommand" and script.strip():
+        encoded = _classify_encoded_powershell(script.strip("\"'"), ctx)
+        return Verdict(level=encoded.level, reasons=[*reasons, *encoded.reasons])
+    if script.strip():
+        inner = classify(script.strip().strip("\"'"), ctx)
+        if inner.level == "blocked":
+            return Verdict(
+                level="blocked",
+                reasons=["Blocked inline PowerShell script", *inner.reasons],
+            )
+    return Verdict(level="caution", reasons=[*reasons, f"Executes inline {cmd} code"])
+
+
+def _classify_inline_segment(
+    cmd: str, unwrapped: list[str], ctx: Context, reasons: list[str]
+) -> Verdict | None:
+    """Classify eval, shell, PowerShell, xargs, and inline-code invocations."""
     if cmd == "eval":
         script = " ".join(unwrapped[1:])
         if script.strip():
@@ -880,25 +909,9 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
         return Verdict(level="caution", reasons=[*reasons, f"Executes inline script via {cmd} -c"])
 
     if cmd in ("powershell", "pwsh"):
-        lower_args = [t.lower() for t in unwrapped[1:]]
-        inline_idx = next(
-            (i for i, t in enumerate(lower_args) if t in POWERSHELL_INLINE_FLAGS), None
-        )
-        if inline_idx is not None:
-            flag = lower_args[inline_idx]
-            script_idx = inline_idx + 2  # +1 for the command name, +1 past the flag
-            script = unwrapped[script_idx] if script_idx < len(unwrapped) else ""
-            if flag == "-encodedcommand" and script.strip():
-                encoded = _classify_encoded_powershell(script.strip("\"'"), ctx)
-                return Verdict(level=encoded.level, reasons=[*reasons, *encoded.reasons])
-            if script.strip():
-                inner = classify(script.strip().strip("\"'"), ctx)
-                if inner.level == "blocked":
-                    return Verdict(
-                        level="blocked",
-                        reasons=["Blocked inline PowerShell script", *inner.reasons],
-                    )
-            return Verdict(level="caution", reasons=[*reasons, f"Executes inline {cmd} code"])
+        verdict = _classify_powershell_segment(cmd, unwrapped, ctx, reasons)
+        if verdict is not None:
+            return verdict
 
     if cmd == "xargs":
         target_idx = next(
@@ -927,6 +940,17 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
                 reasons=[*reasons, f"Runs inline code via {cmd} {used_flag}"],
             )
 
+    return None
+
+
+def _classify_allowlisted_segment(
+    cmd: str,
+    unwrapped: list[str],
+    ctx: Context,
+    reasons: list[str],
+    min_level: RiskLevel,
+) -> Verdict:
+    """Classify allowlisted, version, and family-specific commands down to the fallback."""
     if cmd in CAUTION_COMMANDS:
         return Verdict(
             level="caution", reasons=[*reasons, f"Command '{cmd}' requires confirmation"]
@@ -939,20 +963,16 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
         )
 
     if cmd == "find":
-        v = _classify_find(unwrapped, ctx)
-        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+        return _apply_sudo_prefix(_classify_find(unwrapped, ctx), reasons, min_level)
 
     if cmd == "git":
-        v = _classify_git(unwrapped)
-        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+        return _apply_sudo_prefix(_classify_git(unwrapped), reasons, min_level)
 
     if cmd == "docker":
-        v = _classify_docker(unwrapped)
-        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+        return _apply_sudo_prefix(_classify_docker(unwrapped), reasons, min_level)
 
     if cmd == "ip":
-        v = _classify_ip(unwrapped)
-        return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
+        return _apply_sudo_prefix(_classify_ip(unwrapped), reasons, min_level)
 
     if cmd in SAFE_SUBCOMMANDS:
         args_tuple = tuple(unwrapped[1:])
@@ -979,6 +999,26 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
     return Verdict(
         level="caution", reasons=[*reasons, f"Command '{cmd}' is not on the safe allowlist"]
     )
+
+
+def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
+    if not tokens:
+        return Verdict(level="caution", reasons=["Empty command segment"])
+
+    unwrapped, had_sudo = _strip_sudo(tokens)
+    reasons: list[str] = ["Uses sudo (elevated privileges)"] if had_sudo else []
+    min_level: RiskLevel = "caution" if had_sudo else "safe"
+
+    if not unwrapped:
+        return Verdict(level="caution", reasons=reasons or ["Incomplete sudo command"])
+
+    cmd = _base_command_name(unwrapped[0])
+    verdict = _classify_destructive_segment(cmd, unwrapped, ctx, reasons, min_level)
+    if verdict is None:
+        verdict = _classify_inline_segment(cmd, unwrapped, ctx, reasons)
+    if verdict is None:
+        verdict = _classify_allowlisted_segment(cmd, unwrapped, ctx, reasons, min_level)
+    return verdict
 
 
 def classify(command: str, ctx: Context) -> Verdict:
