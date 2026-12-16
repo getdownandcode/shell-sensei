@@ -232,6 +232,16 @@ SAFETY_CASES: list[tuple[str, str, str]] = [
 ]
 
 
+def test_scanner_preserves_quoted_redirect_and_nested_substitution_edges() -> None:
+    ctx = _posix_ctx()
+    assert classify('echo "a > b" > /tmp/out', ctx).level == "caution"
+    assert classify("echo hi > 'a > b' c", ctx).level == "caution"
+    assert classify('echo hi > "/dev/null"', ctx).level == "caution"
+    assert classify("echo $(echo ')') > /dev/null", ctx).level == "caution"
+    assert classify("echo $(echo $(rm -rf /))", ctx).level == "blocked"
+    assert classify("echo hi > /dev/sda", ctx).level == "blocked"
+
+
 def test_sensitive_flag_set_only_for_secret_bearing_commands() -> None:
     ctx = _posix_ctx()
     assert classify("cat .env", ctx).touches_sensitive_data is True

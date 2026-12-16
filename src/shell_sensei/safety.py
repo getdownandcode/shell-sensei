@@ -347,29 +347,61 @@ class _Segment:
     via_pipe_from_prev: bool
 
 
+@dataclass(frozen=True)
+class _ScanResult:
+    segments: list[_Segment]
+    reasons: list[str]
+    min_level: RiskLevel
+    unclosed: bool
+    redirect_targets: list[str]
+    substitution_inners: list[str]
+
+
+@dataclass
+class _LexState:
+    in_single: bool = False
+    in_double: bool = False
+    escaped: bool = False
+
+    def consume_quote_or_escape(self, ch: str) -> bool:
+        if self.escaped:
+            self.escaped = False
+            return True
+        if ch == "\\" and not self.in_single:
+            self.escaped = True
+            return True
+        if ch == "'" and not self.in_double:
+            self.in_single = not self.in_single
+            return True
+        if ch == '"' and not self.in_single:
+            self.in_double = not self.in_double
+            return True
+        return False
+
+
 def _worst_level(a: RiskLevel, b: RiskLevel) -> RiskLevel:
     return a if _LEVEL_RANK[a] >= _LEVEL_RANK[b] else b
 
 
-def _scan_and_split(command: str) -> tuple[list[_Segment], list[str], RiskLevel, bool]:
-    """Scan unquoted shell operators and split command into segments.
-
-    Returns (segments, caution_reasons, min_level, unclosed_quote).
-    """
+def _scan_command(command: str) -> _ScanResult:
+    """Scan a command once for segmentation, redirections, and substitutions."""
     reasons: list[str] = []
     min_level: RiskLevel = "safe"
-
     compact = re.sub(r"\s+", "", command)
-    if any(pat in compact for pat in FORK_BOMB_PATTERNS):
-        return [], ["Fork bomb pattern detected"], "blocked", False
+    fork_bomb = any(pat in compact for pat in FORK_BOMB_PATTERNS)
 
     segments: list[_Segment] = []
+    redirect_targets: list[str] = []
+    substitution_inners: list[str] = []
     buf: list[str] = []
-    in_single = False
-    in_double = False
-    escaped = False
+    main_lex = _LexState()
+    redirect_lex = _LexState()
+    sub_lex = _LexState()
     via_pipe = False
-    i = 0
+    main_skip_until = 0
+    redirect_skip_until = 0
+    sub_skip_until = 0
+    sub_active = True
     n = len(command)
 
     def flush(next_via_pipe: bool) -> None:
@@ -380,75 +412,131 @@ def _scan_and_split(command: str) -> tuple[list[_Segment], list[str], RiskLevel,
             segments.append(_Segment(raw=text, via_pipe_from_prev=via_pipe))
         via_pipe = next_via_pipe
 
-    while i < n:
-        ch = command[i]
-        if escaped:
-            buf.append(ch)
-            escaped = False
-            i += 1
+    for i, ch in enumerate(command):
+        # Redirection targets follow the original quote-aware scan, skipping each target.
+        if (
+            i >= redirect_skip_until
+            and not redirect_lex.consume_quote_or_escape(ch)
+            and not redirect_lex.in_single
+            and not redirect_lex.in_double
+            and ch == ">"
+        ):
+            two = command[i : i + 2]
+            j = i + (2 if two == ">>" else 1)
+            while j < n and command[j] in " \t":
+                j += 1
+            target_buf: list[str] = []
+            while j < n:
+                cj = command[j]
+                if cj in ("'", '"'):
+                    closing = command.find(cj, j + 1)
+                    if closing == -1:
+                        target_buf.append(command[j + 1 :])
+                        j = n
+                    else:
+                        target_buf.append(command[j + 1 : closing])
+                        j = closing + 1
+                    continue
+                if cj.isspace() or cj in "|;&<>":
+                    break
+                target_buf.append(cj)
+                j += 1
+            if target_buf:
+                redirect_targets.append("".join(target_buf))
+            redirect_skip_until = j
+
+        # Command substitution bodies execute even inside double quotes.
+        if (
+            sub_active
+            and i >= sub_skip_until
+            and not sub_lex.consume_quote_or_escape(ch)
+            and not sub_lex.in_single
+        ):
+            if ch == "`":
+                closing = command.find("`", i + 1)
+                if closing == -1:
+                    sub_active = False
+                else:
+                    substitution_inners.append(command[i + 1 : closing])
+                    sub_skip_until = closing + 1
+            elif ch == "$" and i + 1 < n and command[i + 1] == "(":
+                depth = 1
+                j = i + 2
+                start = j
+                while j < n and depth:
+                    if command[j] == "(":
+                        depth += 1
+                    elif command[j] == ")":
+                        depth -= 1
+                    j += 1
+                if depth == 0:
+                    substitution_inners.append(command[start : j - 1])
+                sub_skip_until = j
+
+        if i < main_skip_until:
             continue
 
-        if ch == "\\" and not in_single:
+        if main_lex.consume_quote_or_escape(ch):
             buf.append(ch)
-            escaped = True
-            i += 1
-            continue
-
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            buf.append(ch)
-            i += 1
-            continue
-
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            buf.append(ch)
-            i += 1
             continue
 
         # Command substitution executes inside double quotes too, only literal in single quotes.
-        if not in_single and (ch == "`" or (ch == "$" and i + 1 < n and command[i + 1] == "(")):
+        if not main_lex.in_single and (
+            ch == "`" or (ch == "$" and i + 1 < n and command[i + 1] == "(")
+        ):
             min_level = _worst_level(min_level, "caution")
             reasons.append("Contains command substitution")
 
-        if not in_single and not in_double:
+        if not main_lex.in_single and not main_lex.in_double:
             two = command[i : i + 2]
             if two in ("&&", "||"):
                 flush(False)
-                i += 2
+                main_skip_until = i + 2
                 continue
             if ch in (";", "\n"):
                 flush(False)
-                i += 1
                 continue
             if ch == "|":
                 flush(True)
-                i += 1
                 continue
             if two == "&>":
                 min_level = _worst_level(min_level, "caution")
                 reasons.append("Contains output redirection")
                 buf.append(two)
-                i += 2
+                main_skip_until = i + 2
                 continue
             if ch == ">":
                 min_level = _worst_level(min_level, "caution")
                 reasons.append("Contains output redirection")
                 if two == ">>":
                     buf.append(two)
-                    i += 2
+                    main_skip_until = i + 2
                     continue
             if ch == "&" and not (i > 0 and command[i - 1] == ">"):
                 flush(False)
-                i += 1
                 continue
 
         buf.append(ch)
-        i += 1
 
     flush(False)
-    unclosed = in_single or in_double
-    return segments, reasons, min_level, unclosed
+    unclosed = main_lex.in_single or main_lex.in_double
+    if fork_bomb:
+        return _ScanResult(
+            segments=[],
+            reasons=["Fork bomb pattern detected"],
+            min_level="blocked",
+            unclosed=False,
+            redirect_targets=redirect_targets,
+            substitution_inners=substitution_inners,
+        )
+    return _ScanResult(
+        segments=segments,
+        reasons=reasons,
+        min_level=min_level,
+        unclosed=unclosed,
+        redirect_targets=redirect_targets,
+        substitution_inners=substitution_inners,
+    )
 
 
 def _base_command_name(token: str) -> str:
@@ -474,7 +562,7 @@ def _strip_sudo(tokens: list[str]) -> tuple[list[str], bool]:
 
 def touches_sensitive_data(command: str, ctx: Context) -> bool:
     """Return True if the command reads likely-secret paths or dumps the environment."""
-    segments, _reasons, _level, _unclosed = _scan_and_split(command.strip())
+    segments = _scan_command(command.strip()).segments
     posix_mode = ctx.shell.lower() not in ("powershell", "cmd")
     lowered_raw = command.lower()
     if any(marker in lowered_raw for marker in SENSITIVE_PATH_MARKERS):
@@ -522,112 +610,6 @@ def _is_system_write_target(path: str) -> bool:
     if any(collapsed.startswith(prefix) for prefix in SYSTEM_WRITE_PREFIXES):
         return True
     return any(norm.startswith(marker) for marker in WINDOWS_SYSTEM_WRITE_MARKERS)
-
-
-def _redirect_targets(command: str) -> list[str]:
-    """Extract unquoted redirection target paths (quote-aware, like the scanner)."""
-    targets: list[str] = []
-    in_single = False
-    in_double = False
-    escaped = False
-    i = 0
-    n = len(command)
-    while i < n:
-        ch = command[i]
-        if escaped:
-            escaped = False
-            i += 1
-            continue
-        if ch == "\\" and not in_single:
-            escaped = True
-            i += 1
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            i += 1
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            i += 1
-            continue
-        if not in_single and not in_double and ch == ">":
-            two = command[i : i + 2]
-            j = i + (2 if two in (">>", "&>") else 1)
-            while j < n and command[j] in " \t":
-                j += 1
-            buf: list[str] = []
-            while j < n:
-                cj = command[j]
-                if cj in ("'", '"'):
-                    closing = command.find(cj, j + 1)
-                    if closing == -1:
-                        buf.append(command[j + 1 :])
-                        j = n
-                    else:
-                        buf.append(command[j + 1 : closing])
-                        j = closing + 1
-                    continue
-                if cj.isspace() or cj in "|;&<>":
-                    break
-                buf.append(cj)
-                j += 1
-            if buf:
-                targets.append("".join(buf))
-            i = j
-            continue
-        i += 1
-    return targets
-
-
-def _substitution_inners(command: str) -> list[str]:
-    """Extract $(...) and backtick contents that actually execute (not single-quoted)."""
-    inners: list[str] = []
-    in_single = False
-    in_double = False
-    escaped = False
-    i = 0
-    n = len(command)
-    while i < n:
-        ch = command[i]
-        if escaped:
-            escaped = False
-            i += 1
-            continue
-        if ch == "\\" and not in_single:
-            escaped = True
-            i += 1
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            i += 1
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            i += 1
-            continue
-        if not in_single and ch == "`":
-            closing = command.find("`", i + 1)
-            if closing == -1:
-                break
-            inners.append(command[i + 1 : closing])
-            i = closing + 1
-            continue
-        if not in_single and ch == "$" and i + 1 < n and command[i + 1] == "(":
-            depth = 1
-            j = i + 2
-            start = j
-            while j < n and depth:
-                if command[j] == "(":
-                    depth += 1
-                elif command[j] == ")":
-                    depth -= 1
-                j += 1
-            if depth == 0:
-                inners.append(command[start : j - 1])
-            i = j
-            continue
-        i += 1
-    return inners
 
 
 def _classify_token_sequence(tokens: list[str], ctx: Context) -> Verdict:
@@ -1010,11 +992,14 @@ def classify(command: str, ctx: Context) -> Verdict:
 
     sensitive = touches_sensitive_data(stripped, ctx)
 
-    segments, scan_reasons, overall_level, unclosed = _scan_and_split(stripped)
+    scan = _scan_command(stripped)
+    segments = scan.segments
+    scan_reasons = scan.reasons
+    overall_level = scan.min_level
     if overall_level == "blocked":
         return Verdict(level="blocked", reasons=scan_reasons, touches_sensitive_data=sensitive)
 
-    if unclosed:
+    if scan.unclosed:
         return Verdict(
             level="caution",
             reasons=["Could not parse shell command cleanly (unclosed quote)"],
@@ -1030,7 +1015,7 @@ def classify(command: str, ctx: Context) -> Verdict:
 
     # Command substitution executes its contents: a blocked inner command
     # blocks the whole command (the scanner already forces at least caution).
-    for inner in _substitution_inners(stripped):
+    for inner in scan.substitution_inners:
         if inner.strip():
             inner_verdict = classify(inner, ctx)
             if inner_verdict.level == "blocked":
@@ -1044,7 +1029,7 @@ def classify(command: str, ctx: Context) -> Verdict:
                 )
 
     # Redirection into a system path overwrites system files; /dev/null is a harmless sink.
-    for target in _redirect_targets(stripped):
+    for target in scan.redirect_targets:
         if _normalize_write_target(target) not in SAFE_WRITE_SINKS and _is_system_write_target(
             target
         ):
