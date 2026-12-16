@@ -427,6 +427,31 @@ def test_raw_flag_skips_summarize_output(monkeypatch: pytest.MonkeyPatch) -> Non
     assert result.exit_code == 0
 
 
+def test_incomplete_capture_reports_skipped_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a: CommandSuggestion(command="ls", explanation="List files.", reads_only=True),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(
+            returncode=0, stdout="partial output", stderr="", combined_output="", truncated=True
+        ),
+    )
+
+    def unexpected_call(*args: object, **kwargs: object) -> str:
+        pytest.fail("Incomplete output was sent to the model")
+
+    monkeypatch.setattr("shell_sensei.llm._call_model", unexpected_call)
+    result = runner.invoke(cli.app, ["list", "files"])
+
+    assert result.exit_code == 0
+    assert "Summary skipped because the output capture is incomplete." in result.output
+
+
 def test_multiline_model_command_rejected_before_gate_and_execution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -811,10 +836,11 @@ def test_config_model_flag_validates_and_saves(
 
     monkeypatch.setattr(cli, "save_config", fake_save)
 
-    ok_res = runner.invoke(cli.app, ["config", "--model", "anthropic/claude-test"])
+    ok_res = runner.invoke(cli.app, ["config", "--model", " anthropic/claude-test "])
     assert ok_res.exit_code == 0
     assert len(saved) == 1
     assert saved[0].model == "anthropic/claude-test"
+    assert "Saved model 'anthropic/claude-test'" in ok_res.output
     assert "export ANTHROPIC_API_KEY='YOUR_KEY_HERE'" in ok_res.output
     assert "sensei doctor" in ok_res.output
 
@@ -901,8 +927,10 @@ def test_multiword_prompt_preserves_embedded_flags(monkeypatch: pytest.MonkeyPat
     assert seen_prompts == ["find files -name *.py"]
 
 
+@pytest.mark.parametrize("root_options", [["--model", "config"], ["-nm", "config"]])
 def test_root_option_value_matching_subcommand_name_stays_prompt(
     monkeypatch: pytest.MonkeyPatch,
+    root_options: list[str],
 ) -> None:
     _patch_basic_env(monkeypatch)
     seen: list[tuple[str, str]] = []
@@ -919,21 +947,27 @@ def test_root_option_value_matching_subcommand_name_stays_prompt(
     )
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "Done.")
 
-    result = runner.invoke(cli.app, ["--model", "config", "list", "files"])
+    result = runner.invoke(cli.app, [*root_options, "list", "files"])
     assert result.exit_code == 0
     assert seen == [("list files", "config")]
 
 
-def test_subcommand_routing_with_inline_root_option(
+@pytest.mark.parametrize("root_options", [["--model=openai/gpt-4o-mini"], ["-nm", "mock/test"]])
+def test_subcommand_routing_after_root_options(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    root_options: list[str],
 ) -> None:
     fake_path = tmp_path / "config.toml"
     monkeypatch.setattr(cli, "load_config", lambda *a, **kw: AppConfig(model="openai/gpt-4o-mini"))
     monkeypatch.setattr(cli, "config_path", lambda: fake_path)
     monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
 
-    result = runner.invoke(cli.app, ["--model=openai/gpt-4o-mini", "config", "--show"])
+    def unexpected_prompt(*args: object, **kwargs: object) -> None:
+        pytest.fail("Configuration subcommand was sent to the prompt workflow")
+
+    monkeypatch.setattr(cli, "_run_prompt_workflow", unexpected_prompt)
+    result = runner.invoke(cli.app, [*root_options, "config", "--show"])
     assert result.exit_code == 0
     assert "Config path:" in result.output
     assert str(fake_path) in result.output

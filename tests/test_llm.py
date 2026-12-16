@@ -437,6 +437,24 @@ def test_summarize_output_redacts_and_truncates_before_model_call(
     assert len(payload["stdout"].encode("utf-8")) <= 8000
 
 
+@pytest.mark.parametrize("status", ["truncated", "timed_out", "interrupted"])
+def test_summarize_output_skips_incomplete_capture(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    def unexpected_call(model: str, messages: list[dict[str, str]]) -> str:
+        pytest.fail("Incomplete output was sent to the model")
+
+    monkeypatch.setattr(llm, "_call_model", unexpected_call)
+    result = ExecutionResult(returncode=0, stdout="partial output", stderr="", combined_output="")
+
+    assert (
+        summarize_output(
+            "show example output", result.model_copy(update={status: True}), "mock/test"
+        )
+        is None
+    )
+
+
 def test_summarize_prompt_states_output_is_untrusted_data(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

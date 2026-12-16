@@ -84,6 +84,18 @@ def test_run_command_truncates_large_output() -> None:
     assert len(res.combined_output.encode("utf-8")) <= 500
 
 
+def test_run_command_streams_long_lines_in_bounded_chunks() -> None:
+    streamed: list[str] = []
+    cmd = f'"{sys.executable}" -c "import sys; sys.stdout.write(\'x\' * 50000)"'
+    result = run_command(cmd, max_output_bytes=500, on_output=streamed.append)
+
+    assert result.returncode == 0
+    assert result.truncated
+    assert len(result.stdout.encode("utf-8")) <= 500
+    assert "".join(streamed) == "x" * 50000
+    assert max(map(len, streamed)) <= 8192
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group semantics")
 def test_timeout_kills_grandchildren_no_orphans(tmp_path: Path) -> None:
     pidfile = tmp_path / "grandchild.pid"

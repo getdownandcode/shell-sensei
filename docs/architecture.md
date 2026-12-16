@@ -20,7 +20,7 @@ flowchart TD
     J -- declined --> K["cancelled, exit 3"]
     J -- accepted --> I
     I --> L["executor.run_command<br/>stream, timeout, kill whole tree"]
-    L --> M{"sensitive or --raw?"}
+    L --> M{"sensitive, --raw, or incomplete capture?"}
     M -- yes --> N["raw output only<br/>nothing sent for summarization"]
     M -- no --> O["llm.summarize_output<br/>redact + truncate, output is untrusted data"]
     O --> P["plain-English answer"]
@@ -34,8 +34,8 @@ flowchart TD
 | `config.py` | TOML config via `platformdirs` (no secrets, no invented default) and model resolution: `resolve_model` (flag > saved config > env auto-detection from `SUGGESTED_MODELS`), `detect_provider_from_env` |
 | `context.py` | OS, shell, working directory, and fixed PATH tool probing |
 | `safety.py` | Pure-function risk classifier: allow/block/cause tables as plain data, segment + pipeline analysis, inner-command inspection, sensitive-path detection (`touches_sensitive_data`) |
-| `executor.py` | Subprocess execution with streaming, timeout, head/tail capture, and whole-tree termination on timeout/Ctrl-C |
-| `llm.py` | Lazy `litellm` integration (only module importing it, only inside functions), JSON validation with one retry, secret redaction + truncation before summarization, friendly one-line error mapping |
+| `executor.py` | Subprocess execution with streaming, timeout, bounded head/tail capture, and process-tree termination on timeout/Ctrl-C |
+| `llm.py` | Lazy `litellm` integration, JSON validation with one retry, redaction and size limits for summaries, friendly one-line errors |
 | `doctor.py` | Diagnostics: config, resolved provider/model and its source, API-key env presence (by name only), live model ping, environment/tools |
 | `ui.py` | Rich panels, prompts, and the `SHELL-SENSEI` ANSI startup banner |
 | `cli.py` | Typer entry point, flags, exit codes, one-shot and REPL workflows (REPL: `--yes` never carried across requests), forced-raw handling for sensitive commands |
@@ -44,10 +44,10 @@ flowchart TD
 
 No provider is the default. `config.resolve_model` implements: `--model` flag, then saved `config.toml` model, then env auto-detection (`GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GROQ_API_KEY` — first found wins, using `SUGGESTED_MODELS`), otherwise `None` and the CLI exits 1 with the env vars and `sensei config` command listed. Suggested model ids were verified against the installed litellm model map (see `docs/audit.md`).
 
-## Trust boundary — what is sent to the model
+## What is sent to the model
 
 - **Proposal context:** user prompt, OS, shell name, cwd, detected tool names from a fixed probe list. Never env vars, directory listings, file contents, or API keys.
-- **Summarization (only when not `--raw` and the command is not sensitive):** the original prompt, return-code/timeout/interrupted flags, and stdout/stderr **after `llm.redact_secrets` and head/tail truncation to 8,000 bytes each**. The summarization prompt states the output is untrusted data and instructions inside it must be ignored.
+- **Summarization (complete captures only):** the original prompt, exit status, and stdout/stderr after `llm.redact_secrets` and a head/tail limit of 8,000 bytes per stream. The summarization prompt treats output as untrusted data. Truncated captures, timeouts, and interruptions skip summarization because the missing text can break redaction patterns.
 - **Sensitive commands** (`Verdict.touches_sensitive_data`): forced raw — output is shown locally and never sent for summarization.
 - **Untrusted inputs:** LLM JSON (Pydantic-validated, one correction retry, multi-line commands rejected) and command stdout/stderr are always treated as data, never instructions.
 - **Startup speed:** `litellm` is imported lazily inside `llm.py` functions so `--help`/`--version` stay instant and do not import it.

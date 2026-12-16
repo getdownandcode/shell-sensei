@@ -7,12 +7,12 @@ The gate is a **best-effort static guardrail, not a sandbox**: it classifies the
 ## Classification flow
 
 1. Empty/whitespace-only → `caution`. (The CLI and `CommandSuggestion` validator additionally reject multi-line LLM commands before the gate; the gate itself still splits on newlines as defense in depth.)
-2. **Sensitive-path scan** (`touches_sensitive_data`): commands touching `.env*`, `.ssh/`, `.aws/`, `.gnupg/`, `.git-credentials`, `.netrc`, `id_rsa*`/`id_ed25519*`/`id_ecdsa*`/`id_dsa*`, `/etc/shadow`, credential/token files, browser profile dirs (Chrome/Chromium/Firefox/Mozilla/Edge/Safari), keychains, `~/.kube/config`, `~/.docker/config.json`, or bare `env`/`printenv` are at least `caution` — even for allowlisted readers — and the CLI forces raw mode so their output is never sent to the LLM.
-3. Scan the raw string (respecting quotes) for high-risk constructs:
+2. Scan the raw string once per command or nested command to collect pipeline and chain segments, redirection targets, and substitution bodies:
    - Unquoted redirection (`>`, `>>`, `&>`) or command substitution (`$(...)`, backticks) → at least `caution`. Substitution contents are classified recursively: a `blocked` inner command blocks the whole.
    - Fork-bomb patterns → `blocked`.
    - Redirection to a system path (`/etc/…`, `/dev/…` except the harmless `/dev/null` sink, `C:\Windows\…`, drive roots, …) → `blocked`.
-4. Split into pipeline/chain segments on `|`, `&&`, `||`, `;`, `&`, and newlines (respecting quotes). Parse each with `shlex` (`posix=False` for powershell/cmd); unparseable/unclosed-quote → `caution`.
+3. **Sensitive-path check** (`touches_sensitive_data`): inspect the original string and reuse the collected segments. Commands touching `.env*`, `.ssh/`, `.aws/`, `.gnupg/`, `.git-credentials`, `.netrc`, `id_rsa*`/`id_ed25519*`/`id_ecdsa*`/`id_dsa*`, `/etc/shadow`, credential/token files, browser profile dirs, keychains, `~/.kube/config`, `~/.docker/config.json`, or bare `env`/`printenv` are at least `caution` and the CLI forces raw mode.
+4. Parse the collected segments with `shlex` (`posix=False` for powershell/cmd). Unparseable segments and unclosed quotes require at least `caution`.
 5. Classify every segment against the rule tables (plain data at the top of `safety.py`). Overall verdict is the worst segment (`blocked` > `caution` > `safe`), with special handling:
    - `sudo` is unwrapped so `sudo rm -rf /` is still `blocked`.
    - `rm` root/home/system targets are normalized first (`//`, `/./`, `/*/`, `$HOME/.`, quoted/escaped forms all count as root).
@@ -40,7 +40,7 @@ The gate is a **best-effort static guardrail, not a sandbox**: it classifies the
   - Any unrecognized command (unknown means `caution`)
 - **`safe`** — read-only allowlisted commands (`ls`, `pwd`, `cat`, `head`, `tail`, `du`, `df`, `ps`, `lsof`, `ss`, `netstat`, `ip addr`, safe `find` without `-delete`/`-exec`/`-ok`, read-only `git`/`docker` subcommands, tool version checks, Windows read-only equivalents) — unless a sensitive marker is present, which raises them to `caution`.
 
-Execution itself (`executor.py`) streams output, enforces a timeout, truncates head+tail, and on timeout/Ctrl-C terminates the whole process tree (POSIX process group SIGTERM→SIGKILL with reaping; Windows `taskkill /T /F`). Detached (`setsid`/`nohup`) descendants can escape group termination — a known limitation, not a silent guarantee.
+Execution (`executor.py`) streams output and keeps a bounded head/tail capture. On timeout or Ctrl-C it attempts to terminate the process group on POSIX or the process tree on Windows. Detached descendants can escape group termination. Incomplete captures remain local.
 
 ## Extending rules
 

@@ -287,12 +287,15 @@ def propose_command(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
 
 def summarize_output(
     prompt: str, result: ExecutionResult, model: str, *, max_output_bytes: int = 8000
-) -> str:
+) -> str | None:
     """Summarize untrusted command output into a brief plain-English answer.
 
-    Output is secret-redacted and head/tail-truncated here so that every
-    caller sending output to the model passes through this boundary.
+    Redact complete output before applying the provider byte limit. Skip
+    incomplete captures because missing text can break redaction patterns.
     """
+    if result.truncated or result.timed_out or result.interrupted:
+        return None
+
     safe_stdout, _ = truncate_head_tail(redact_secrets(result.stdout), max_output_bytes)
     safe_stderr, _ = truncate_head_tail(redact_secrets(result.stderr), max_output_bytes)
     user_payload = json.dumps(

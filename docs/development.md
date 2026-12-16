@@ -47,7 +47,7 @@ Resolution order (`config.resolve_model`): `--model` flag → saved `config.toml
 
 - Config path: OS user config dir via `platformdirs` (`config.toml`). A missing file means "no saved model" — nothing is written until `sensei config` saves one, and no provider is ever invented as a fallback.
 - API keys are read strictly from environment variables and never stored in config or logs. Generic LLM error details are scrubbed of env-secret values.
-- Before any output is sent for summarization it is secret-redacted and head/tail-truncated (`llm.redact_secrets`); sensitive-path commands are forced raw and never summarized. See `docs/architecture.md` for the exact data sent to the model.
+- The executor streams live output and keeps bounded head/tail buffers. The summarizer uses complete captures only, applies `llm.redact_secrets` first, then applies the provider byte limit. Sensitive-path commands, truncated captures, timeouts, and interruptions stay local. See [what is sent to the model](architecture.md#what-is-sent-to-the-model).
 - No telemetry is collected anywhere.
 
 ## Safety gate changes

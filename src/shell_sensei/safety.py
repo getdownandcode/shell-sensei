@@ -383,6 +383,45 @@ def _worst_level(a: RiskLevel, b: RiskLevel) -> RiskLevel:
     return a if _LEVEL_RANK[a] >= _LEVEL_RANK[b] else b
 
 
+def _read_redirect_target(command: str, start: int) -> tuple[str | None, int]:
+    """Read the redirection target and return the next offset to scan."""
+    index = start + (2 if command.startswith(">>", start) else 1)
+    while index < len(command) and command[index] in " \t":
+        index += 1
+
+    parts: list[str] = []
+    while index < len(command):
+        char = command[index]
+        if char in ("'", '"'):
+            closing = command.find(char, index + 1)
+            if closing == -1:
+                parts.append(command[index + 1 :])
+                return "".join(parts), len(command)
+            parts.append(command[index + 1 : closing])
+            index = closing + 1
+        elif char.isspace() or char in "|;&<>":
+            break
+        else:
+            parts.append(char)
+            index += 1
+    return ("".join(parts) if parts else None), index
+
+
+def _read_parenthesized_substitution(command: str, start: int) -> tuple[str | None, int]:
+    """Collect a substitution body for recursive classification."""
+    depth = 1
+    index = start
+    while index < len(command):
+        if command[index] == "(":
+            depth += 1
+        elif command[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return command[start:index], index + 1
+        index += 1
+    return None, index
+
+
 def _scan_command(command: str) -> _ScanResult:
     """Scan a command once for segmentation, redirections, and substitutions."""
     reasons: list[str] = []
@@ -413,7 +452,8 @@ def _scan_command(command: str) -> _ScanResult:
         via_pipe = next_via_pipe
 
     for i, ch in enumerate(command):
-        # Redirection targets follow the original quote-aware scan, skipping each target.
+        # Each reader advances past the text it owns while segment splitting
+        # still sees the original command.
         if (
             i >= redirect_skip_until
             and not redirect_lex.consume_quote_or_escape(ch)
@@ -421,29 +461,9 @@ def _scan_command(command: str) -> _ScanResult:
             and not redirect_lex.in_double
             and ch == ">"
         ):
-            two = command[i : i + 2]
-            j = i + (2 if two == ">>" else 1)
-            while j < n and command[j] in " \t":
-                j += 1
-            target_buf: list[str] = []
-            while j < n:
-                cj = command[j]
-                if cj in ("'", '"'):
-                    closing = command.find(cj, j + 1)
-                    if closing == -1:
-                        target_buf.append(command[j + 1 :])
-                        j = n
-                    else:
-                        target_buf.append(command[j + 1 : closing])
-                        j = closing + 1
-                    continue
-                if cj.isspace() or cj in "|;&<>":
-                    break
-                target_buf.append(cj)
-                j += 1
-            if target_buf:
-                redirect_targets.append("".join(target_buf))
-            redirect_skip_until = j
+            target, redirect_skip_until = _read_redirect_target(command, i)
+            if target is not None:
+                redirect_targets.append(target)
 
         # Command substitution bodies execute even inside double quotes.
         if (
@@ -460,18 +480,9 @@ def _scan_command(command: str) -> _ScanResult:
                     substitution_inners.append(command[i + 1 : closing])
                     sub_skip_until = closing + 1
             elif ch == "$" and i + 1 < n and command[i + 1] == "(":
-                depth = 1
-                j = i + 2
-                start = j
-                while j < n and depth:
-                    if command[j] == "(":
-                        depth += 1
-                    elif command[j] == ")":
-                        depth -= 1
-                    j += 1
-                if depth == 0:
-                    substitution_inners.append(command[start : j - 1])
-                sub_skip_until = j
+                inner, sub_skip_until = _read_parenthesized_substitution(command, i + 2)
+                if inner is not None:
+                    substitution_inners.append(inner)
 
         if i < main_skip_until:
             continue
@@ -564,6 +575,11 @@ def touches_sensitive_data(command: str, ctx: Context) -> bool:
     """Return True if the command reads likely-secret paths or dumps the environment."""
     segments = _scan_command(command.strip()).segments
     posix_mode = ctx.shell.lower() not in ("powershell", "cmd")
+    return _touches_sensitive_data(command, segments, posix_mode)
+
+
+def _touches_sensitive_data(command: str, segments: list[_Segment], posix_mode: bool) -> bool:
+    """Check sensitive markers in the original text and already scanned segments."""
     lowered_raw = command.lower()
     if any(marker in lowered_raw for marker in SENSITIVE_PATH_MARKERS):
         return True
@@ -1030,10 +1046,10 @@ def classify(command: str, ctx: Context) -> Verdict:
     if not stripped:
         return Verdict(level="caution", reasons=["Empty command"])
 
-    sensitive = touches_sensitive_data(stripped, ctx)
-
     scan = _scan_command(stripped)
     segments = scan.segments
+    posix_mode = ctx.shell.lower() not in ("powershell", "cmd")
+    sensitive = _touches_sensitive_data(stripped, segments, posix_mode)
     scan_reasons = scan.reasons
     overall_level = scan.min_level
     if overall_level == "blocked":
@@ -1079,7 +1095,6 @@ def classify(command: str, ctx: Context) -> Verdict:
                 touches_sensitive_data=sensitive,
             )
 
-    posix_mode = ctx.shell.lower() not in ("powershell", "cmd")
     all_reasons: list[str] = list(scan_reasons)
     pipeline_downloader = False
     pipeline_decoder = False

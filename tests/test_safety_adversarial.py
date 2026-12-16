@@ -59,6 +59,7 @@ BLOCKED_CASES: list[tuple[str, str]] = [
     ("echo $(rm -rf /)", "posix"),
     ("echo `rm -rf /`", "posix"),
     ("ls $(sudo rm -rf /)", "posix"),
+    ("echo $(echo $(rm -rf /))", "posix"),
     # find -exec / xargs with blocked inner commands
     ("find . -exec rm -rf / {} +", "posix"),
     ("find . -type f -exec sh -c 'rm -rf /' \\;", "posix"),

@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Allow redirecting output to `/dev/null` (e.g. `cmd > /dev/null 2>&1`) as a caution instead of blocking it as a system-path write; real device paths such as `/dev/sda` remain blocked.
+- Route prompts and subcommands after parsing root options, including grouped short options such as `-nm`.
+- Bound subprocess output capture while streaming. Summaries use only complete captures, with redaction before the provider byte limit.
+
+### Changed
+
+- Set the minimum Typer version to 0.16.1, which supports the CLI's option annotations.
+- Reuse the safety scan for sensitive-path checks and simplify the scanner helpers.
+- Shorten the quickstart and add code entry points to the contributor guide.
 
 ## [0.3.0] - 2026-12-13
 

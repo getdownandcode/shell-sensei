@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
+from shell_sensei import safety
 from shell_sensei.models import Context, Verdict
 from shell_sensei.safety import classify
 
@@ -240,6 +243,15 @@ def test_scanner_preserves_quoted_redirect_and_nested_substitution_edges() -> No
     assert classify("echo $(echo ')') > /dev/null", ctx).level == "caution"
     assert classify("echo $(echo $(rm -rf /))", ctx).level == "blocked"
     assert classify("echo hi > /dev/sda", ctx).level == "blocked"
+
+
+def test_classifier_scans_once_and_keeps_sensitive_verdict() -> None:
+    with patch.object(safety, "_scan_command", wraps=safety._scan_command) as scan:
+        verdict = classify("cat .env", _posix_ctx())
+
+    scan.assert_called_once_with("cat .env")
+    assert verdict.level == "caution"
+    assert verdict.touches_sensitive_data
 
 
 def test_decomposed_segment_rules_preserve_sudo_and_fallback_reasons() -> None:

@@ -7,7 +7,7 @@ from typing import Any
 
 import typer
 from pydantic import ValidationError
-from typer.core import TyperGroup
+from typer.core import TyperCommand, TyperGroup
 
 from shell_sensei import __version__
 from shell_sensei.config import (
@@ -38,42 +38,21 @@ from shell_sensei.ui import (
     print_error,
 )
 
+_PROMPT_WORDS = "shell_sensei.prompt_words"
+_PROMPT_COMMAND = TyperCommand(name="prompt")
+
 
 class _PromptOrSubcommandGroup(TyperGroup):
-    """Route known subcommands normally and pass remaining positional args as prompt words."""
+    """Route prompts after Typer has consumed the root options."""
 
-    def _first_positional(self, ctx: Any, args: list[str]) -> str | None:
-        """Return the first positional argument, skipping root options and their values."""
-        value_opts = {
-            opt
-            for param in self.get_params(ctx)
-            if not getattr(param, "is_flag", False)
-            for opt in (*getattr(param, "opts", ()), *getattr(param, "secondary_opts", ()))
-        }
-        idx = 0
-        while idx < len(args):
-            arg = args[idx]
-            if arg == "--":
-                return args[idx + 1] if idx + 1 < len(args) else None
-            if arg in value_opts:
-                idx += 2
-                continue
-            is_inline_value = any(
-                (opt.startswith("--") and arg.startswith(f"{opt}="))
-                or (len(opt) == 2 and arg.startswith(opt) and len(arg) > 2)
-                for opt in value_opts
-            )
-            if is_inline_value or (arg.startswith("-") and arg != "-"):
-                idx += 1
-                continue
-            return arg
-        return None
+    def resolve_command(self, ctx: Any, args: list[str]) -> tuple[str | None, Any, list[str]]:
+        if self.get_command(ctx, args[0]) is not None:
+            return super().resolve_command(ctx, args)
 
-    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
-        first = self._first_positional(ctx, args)
-        if first is not None and self.get_command(ctx, first) is not None:
-            return super().parse_args(ctx, args)
-        return super(TyperGroup, self).parse_args(ctx, args)
+        # The group needs a command to dispatch. The root callback owns the prompt
+        # workflow, so give it the words and return an unregistered placeholder.
+        ctx.meta[_PROMPT_WORDS] = args
+        return "prompt", _PROMPT_COMMAND, []
 
 
 app = typer.Typer(
@@ -186,9 +165,7 @@ def _process_prompt(
         print_error(f"Refusing to run blocked command ({reasons}).")
         return 2
 
-    effective_raw = raw
     if verdict.touches_sensitive_data:
-        effective_raw = True
         typer.echo(
             "Note: this command may touch sensitive paths, so its output will "
             "not be sent to the LLM for summarization (raw output only)."
@@ -207,13 +184,16 @@ def _process_prompt(
         typer.echo("Command interrupted.", err=True)
         return 3
 
-    if not effective_raw:
+    if not (raw or verdict.touches_sensitive_data):
         try:
             summary = summarize_output(prompt, result, model)
         except LLMError as exc:
             print_error(f"Could not summarize output: {exc}")
         else:
-            print_answer(summary)
+            if summary is None:
+                typer.echo("Summary skipped because the output capture is incomplete.", err=True)
+            else:
+                print_answer(summary)
 
     if result.timed_out or result.returncode != 0:
         if result.timed_out:
@@ -291,9 +271,8 @@ def _run_interactive_workflow(
 
 def _save_validated_model(value: str) -> None:
     """Validate a model via AppConfig, persist it, and display env-var setup instructions."""
-    model_str = value.strip()
     try:
-        validated = AppConfig(model=model_str)
+        validated = AppConfig(model=value)
     except ValidationError as exc:
         msg = exc.errors()[0]["msg"] if exc.errors() else "invalid model"
         print_error(f"Invalid model: {msg}")
@@ -305,8 +284,9 @@ def _save_validated_model(value: str) -> None:
         print_error(str(exc))
         raise typer.Exit(code=1) from exc
 
-    typer.echo(f"Saved model '{model_str}' to {saved_path}")
-    _maybe_echo_key_hint(model_str)
+    assert validated.model is not None
+    typer.echo(f"Saved model '{validated.model}' to {saved_path}")
+    _maybe_echo_key_hint(validated.model)
     typer.echo("Test your setup with: sensei doctor")
 
 
@@ -359,10 +339,10 @@ def main_callback(
     ),
 ) -> None:
     """Root CLI callback."""
-    if typer_ctx.invoked_subcommand is not None:
+    prompt_words = typer_ctx.meta.get(_PROMPT_WORDS)
+    if prompt_words is None and typer_ctx.invoked_subcommand is not None:
         return
 
-    prompt_words = typer_ctx.args
     if interactive and prompt_words:
         print_error("Use either a prompt or --interactive, not both.")
         raise typer.Exit(code=1)
@@ -377,7 +357,7 @@ def main_callback(
         )
         return
 
-    prompt = " ".join(prompt_words).strip()
+    prompt = " ".join(prompt_words or ()).strip()
     if not prompt:
         print_error("Please provide a prompt or subcommand (run --help for usage).")
         raise typer.Exit(code=1)
