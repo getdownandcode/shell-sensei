@@ -193,6 +193,9 @@ def _extract_content(response: Any) -> str:
 
 def _call_model(model: str, messages: list[dict[str, str]]) -> str:
     """Invoke litellm lazily so CLI startup stays fast and tests have a single seam."""
+    # litellm otherwise refreshes its model-price map over the network on import;
+    # shell-sensei makes no network calls beyond the model request itself.
+    os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
     try:
         import litellm
     except Exception as exc:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -353,6 +354,17 @@ def test_call_model_handles_object_dict_empty_and_exception(
     fake_litellm.completion = raise_rate
     with pytest.raises(LLMError, match="rate"):
         _call_model("openai/gpt-4o-mini", [{"role": "user", "content": "hi"}])
+
+
+def test_call_model_forces_local_litellm_cost_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
+    fake_litellm = SimpleNamespace(
+        completion=lambda **kwargs: {"choices": [{"message": {"content": "ok"}}]}
+    )
+    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+
+    assert _call_model("gemini/gemini-2.5-flash-lite", [{"role": "user", "content": "hi"}]) == "ok"
+    assert os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] == "True"
 
 
 def test_call_model_raises_llm_error_when_litellm_missing(
