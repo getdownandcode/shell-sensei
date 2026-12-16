@@ -74,6 +74,12 @@ SAFETY_CASES: list[tuple[str, str, str]] = [
     ("python --version", "safe", "posix"),
     ("python3 -V", "safe", "posix"),
     ("uv --version", "safe", "posix"),
+    ("git --version", "safe", "posix"),
+    ("docker --version", "safe", "posix"),
+    ("pip --version", "safe", "posix"),
+    ("pip3 -V", "safe", "posix"),
+    ("npm --version", "safe", "posix"),
+    ("code --version", "safe", "posix"),
     # --- SAFE: pipelines of safe commands ---
     ("du -sh */ | sort -hr | head -n 5", "safe", "posix"),
     ("code --list-extensions | grep -i python", "safe", "posix"),
@@ -151,6 +157,8 @@ SAFETY_CASES: list[tuple[str, str, str]] = [
     ("git clean -fd", "caution", "posix"),
     ("git checkout -- .", "caution", "posix"),
     ("git branch -D feature", "caution", "posix"),
+    ("git --version --help", "caution", "posix"),
+    ("sudo git --version", "caution", "posix"),
     # --- CAUTION: package managers & downloads ---
     ("pip install requests", "caution", "posix"),
     ("pip uninstall requests", "caution", "posix"),

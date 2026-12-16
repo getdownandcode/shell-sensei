@@ -93,11 +93,11 @@ SAFE_SUBCOMMANDS: dict[str, frozenset[tuple[str, ...]]] = {
             ("a",),
         }
     ),
-    "code": frozenset({("--list-extensions",), ("--version",), ("-v",)}),
-    "pip": frozenset({("list",), ("show",), ("--version",), ("-V",)}),
-    "pip3": frozenset({("list",), ("show",), ("--version",), ("-V",)}),
-    "npm": frozenset({("list",), ("ls",), ("--version",), ("-v",)}),
-    "uv": frozenset({("--version",), ("-V",), ("pip", "list"), ("pip", "show")}),
+    "code": frozenset({("--list-extensions",)}),
+    "pip": frozenset({("list",), ("show",)}),
+    "pip3": frozenset({("list",), ("show",)}),
+    "npm": frozenset({("list",), ("ls",)}),
+    "uv": frozenset({("pip", "list"), ("pip", "show")}),
 }
 
 VERSION_FLAGS: frozenset[str] = frozenset({"--version", "-V", "-v"})
@@ -937,6 +937,12 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
             level="caution", reasons=[*reasons, f"Command '{cmd}' requires confirmation"]
         )
 
+    if cmd in VERSION_SAFE_TOOLS and len(unwrapped) == 2 and unwrapped[1] in VERSION_FLAGS:
+        return Verdict(
+            level=_worst_level(min_level, "safe"),
+            reasons=[*reasons, f"Version check for {cmd}"],
+        )
+
     if cmd == "find":
         v = _classify_find(unwrapped, ctx)
         return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
@@ -952,12 +958,6 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
     if cmd == "ip":
         v = _classify_ip(unwrapped)
         return Verdict(level=_worst_level(min_level, v.level), reasons=reasons + v.reasons)
-
-    if cmd in VERSION_SAFE_TOOLS and len(unwrapped) == 2 and unwrapped[1] in VERSION_FLAGS:
-        return Verdict(
-            level=_worst_level(min_level, "safe"),
-            reasons=[*reasons, f"Version check for {cmd}"],
-        )
 
     if cmd in SAFE_SUBCOMMANDS:
         args_tuple = tuple(unwrapped[1:])
