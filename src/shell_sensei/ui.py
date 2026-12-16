@@ -62,6 +62,28 @@ def print_banner(console: Console | None = None) -> None:
     target.print()
 
 
+def _print_field(
+    console: Console | None,
+    label: str,
+    value: str,
+    label_style: str,
+    *,
+    value_style: str | None = None,
+) -> None:
+    """Print a labeled UI line using Text spans so untrusted values cannot inject Rich markup."""
+    target = console or _default_console
+    value_part: str | tuple[str, str] = (value, value_style) if value_style else value
+    line = Text.assemble("  ", (f"{label:<10}", label_style), value_part)
+    target.print(line, highlight=False)
+
+
+def _print_bullet(console: Console | None, item: str) -> None:
+    """Print an indented dim bullet item using Text spans so brackets stay literal."""
+    target = console or _default_console
+    line = Text.assemble("              ", (f"• {item}", "dim"))
+    target.print(line, highlight=False)
+
+
 def print_command_plan(
     suggestion: CommandSuggestion,
     verdict: Verdict,
@@ -72,21 +94,17 @@ def print_command_plan(
     target = console or _default_console
     safety_style = _SAFETY_STYLES.get(verdict.level, "bold white")
 
-    target.print(f"  [bold cyan]{'command':<10}[/bold cyan]{suggestion.command}")
-    target.print(f"  [bold cyan]{'why':<10}[/bold cyan]{suggestion.explanation}")
-    target.print(
-        f"  [bold cyan]{'safety':<10}[/bold cyan][{safety_style}]{verdict.level}[/{safety_style}]"
-    )
+    _print_field(target, "command", suggestion.command or "", "bold cyan")
+    _print_field(target, "why", suggestion.explanation, "bold cyan")
+    _print_field(target, "safety", verdict.level, "bold cyan", value_style=safety_style)
 
     if verdict.level != "safe" and verdict.reasons:
-        target.print(
-            f"  [bold cyan]{'reason':<10}[/bold cyan][dim]{'; '.join(verdict.reasons)}[/dim]"
-        )
+        _print_field(target, "reason", "; ".join(verdict.reasons), "bold cyan", value_style="dim")
 
     if show_explain and suggestion.flag_breakdown:
-        target.print(f"  [bold cyan]{'flags':<10}[/bold cyan]")
+        _print_field(target, "flags", "", "bold cyan")
         for item in suggestion.flag_breakdown:
-            target.print(f"              [dim]• {item}[/dim]")
+            _print_bullet(target, item)
 
     target.print()
 
@@ -95,19 +113,17 @@ def print_answer(summary: str, console: Console | None = None) -> None:
     """Print the plain-English answer produced from command output."""
     target = console or _default_console
     target.print()
-    target.print(f"  [bold green]{'answer':<10}[/bold green]{summary}")
+    _print_field(target, "answer", summary, "bold green")
 
 
 def print_clarification(question: str, console: Console | None = None) -> None:
     """Print a clarification question when no command could be generated safely."""
-    target = console or _default_console
-    target.print(f"  [bold yellow]{'clarify':<10}[/bold yellow]{question}")
+    _print_field(console, "clarify", question, "bold yellow")
 
 
 def print_error(message: str, console: Console | None = None) -> None:
     """Print a short error message."""
-    target = console or _default_console
-    target.print(f"  [bold red]{'error':<10}[/bold red]{message}")
+    _print_field(console, "error", message, "bold red")
 
 
 def confirm_execution(command: str) -> bool:

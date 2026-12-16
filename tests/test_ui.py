@@ -73,3 +73,103 @@ def test_print_answer_clarification_and_error() -> None:
     assert "14 images using 6.2 GB." in output
     assert "Which port do you want to inspect?" in output
     assert "Missing GEMINI_API_KEY." in output
+
+
+def test_print_command_plan_preserves_bracket_character_classes() -> None:
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, color_system=None, width=120)
+    suggestion = CommandSuggestion(
+        command="grep '[a-z]' app.log",
+        explanation="Search for lowercase [a-z] characters.",
+        reads_only=True,
+        flag_breakdown=["'[a-z]': match lowercase ASCII letters"],
+    )
+    verdict = Verdict(level="safe", reasons=[])
+
+    print_command_plan(suggestion, verdict, show_explain=True, console=console)
+    output = buf.getvalue()
+    assert "grep '[a-z]' app.log" in output
+    assert "Search for lowercase [a-z] characters." in output
+    assert "'[a-z]': match lowercase ASCII letters" in output
+
+
+def test_ui_helpers_preserve_closing_markup_tags_without_markup_error() -> None:
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, color_system=None, width=120)
+    suggestion = CommandSuggestion(
+        command="ls [/tmp]",
+        explanation="List [/bold] directory literally.",
+        reads_only=True,
+        flag_breakdown=["[/tmp]: path argument with [/bold]"],
+    )
+    verdict = Verdict(level="caution", reasons=["Uses [/tmp] and [/bold]"])
+
+    print_command_plan(suggestion, verdict, show_explain=True, console=console)
+    print_answer("Found [/tmp] and [/bold].", console=console)
+    print_clarification("Did you mean [/tmp] or [/bold]?", console=console)
+    print_error("Failed on [/tmp] with [/bold].", console=console)
+
+    output = buf.getvalue()
+    assert "ls [/tmp]" in output
+    assert "List [/bold] directory literally." in output
+    assert "Uses [/tmp] and [/bold]" in output
+    assert "[/tmp]: path argument with [/bold]" in output
+    assert "Found [/tmp] and [/bold]." in output
+    assert "Did you mean [/tmp] or [/bold]?" in output
+    assert "Failed on [/tmp] with [/bold]." in output
+
+
+def test_ui_helpers_do_not_inject_ansi_or_links_on_truecolor_console() -> None:
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=True, color_system="truecolor", width=120)
+    spoof = "[red]spoofed[/red]"
+    evil_link = "[link=https://evil.example]click[/link]"
+    payload = f"{spoof} {evil_link}"
+
+    suggestion = CommandSuggestion(
+        command=f"echo '{spoof}'",
+        explanation=f"Why {payload}",
+        reads_only=False,
+        flag_breakdown=[payload],
+    )
+    verdict = Verdict(level="caution", reasons=[f"Reason {payload}"])
+
+    print_command_plan(suggestion, verdict, show_explain=True, console=console)
+    print_answer(f"Ans {payload}", console=console)
+    print_clarification(f"Ask {payload}", console=console)
+    print_error(f"Err {payload}", console=console)
+
+    output = buf.getvalue()
+    assert f"echo '{spoof}'" in output
+    assert f"Why {payload}" in output
+    assert f"Reason {payload}" in output
+    assert f"• {payload}" in output
+    assert f"Ans {payload}" in output
+    assert f"Ask {payload}" in output
+    assert f"Err {payload}" in output
+    assert "\x1b[31m" not in output
+    assert "\x1b]8;" not in output
+
+
+def test_print_command_plan_preserves_exact_layout_and_alignment() -> None:
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, color_system=None, width=120)
+    suggestion = CommandSuggestion(
+        command="rm -rf /tmp/demo",
+        explanation="Deletes demo directory.",
+        reads_only=False,
+        flag_breakdown=["-rf: recursive force"],
+    )
+    verdict = Verdict(level="blocked", reasons=["Dangerous recursive delete"])
+
+    print_command_plan(suggestion, verdict, show_explain=True, console=console)
+
+    assert buf.getvalue() == (
+        "  command   rm -rf /tmp/demo\n"
+        "  why       Deletes demo directory.\n"
+        "  safety    blocked\n"
+        "  reason    Dangerous recursive delete\n"
+        "  flags     \n"
+        "              • -rf: recursive force\n"
+        "\n"
+    )
