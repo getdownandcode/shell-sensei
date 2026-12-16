@@ -737,9 +737,59 @@ def test_config_show_prints_path_model_hint_and_doctor_and_hides_secret(
     assert result.exit_code == 0
     assert "openai/gpt-4o-mini" in result.output
     assert str(fake_path) in result.output
-    assert "export OPENAI_API_KEY='YOUR_KEY_HERE'" in result.output
+    assert "YOUR_KEY_HERE" not in result.output
+    assert "export OPENAI_API_KEY" not in result.output
     assert "sensei doctor" in result.output
     assert sentinel not in result.output
+
+
+def test_config_show_prints_key_hint_when_env_key_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_path = tmp_path / "custom" / "config.toml"
+
+    monkeypatch.setattr(cli, "load_config", lambda *a, **kw: AppConfig(model="openai/gpt-4o-mini"))
+    monkeypatch.setattr(cli, "config_path", lambda: fake_path)
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+
+    result = runner.invoke(cli.app, ["config", "--show"])
+    assert result.exit_code == 0
+    assert "openai/gpt-4o-mini" in result.output
+    assert str(fake_path) in result.output
+    assert "export OPENAI_API_KEY='YOUR_KEY_HERE'" in result.output
+    assert "sensei doctor" in result.output
+
+
+def test_config_model_flag_omits_key_hint_when_env_key_set(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    sentinel = "sk-ant-sentinel-do-not-print"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", sentinel)
+    saved: list[AppConfig] = []
+    fake_path = tmp_path / "config.toml"
+
+    monkeypatch.setattr(
+        cli, "load_config", lambda *a, **kw: AppConfig(model="gemini/gemini-3.5-flash-lite")
+    )
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="bash"))
+    monkeypatch.setattr(cli, "config_path", lambda: fake_path)
+
+    def fake_save(cfg: AppConfig) -> Path:
+        saved.append(cfg)
+        return fake_path
+
+    monkeypatch.setattr(cli, "save_config", fake_save)
+
+    result = runner.invoke(cli.app, ["config", "--model", "anthropic/claude-test"])
+    assert result.exit_code == 0
+    assert len(saved) == 1
+    assert saved[0].model == "anthropic/claude-test"
+    assert "Saved model 'anthropic/claude-test'" in result.output
+    assert "YOUR_KEY_HERE" not in result.output
+    assert sentinel not in result.output
+    assert "sensei doctor" in result.output
 
 
 def test_config_model_flag_validates_and_saves(

@@ -69,11 +69,12 @@ def _version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
-def _maybe_echo_key_hint(model: str, shell: str) -> None:
+def _maybe_echo_key_hint(model: str, shell: str | None = None) -> None:
     """Print an env-var export template when a known provider has no key set in the environment."""
     expected_envs = api_key_envs_for_model(model)
     if expected_envs and not any(os.environ.get(var, "").strip() for var in expected_envs):
-        typer.echo(key_setup_hint(model, shell))
+        target_shell = shell if shell is not None else detect_context().shell
+        typer.echo(key_setup_hint(model, target_shell))
 
 
 def _escalate_if_mutating(verdict: Verdict, reads_only: bool) -> Verdict:
@@ -279,7 +280,7 @@ def _save_validated_model(value: str) -> None:
         print_error("Invalid model: model must not be empty")
         raise typer.Exit(code=1)
     typer.echo(f"Saved model '{model_str}' to {saved_path}")
-    typer.echo(key_setup_hint(model_str, detect_context().shell))
+    _maybe_echo_key_hint(model_str)
     typer.echo("Test your setup with: sensei doctor")
 
 
@@ -415,7 +416,7 @@ def config(
         resolved = resolve_model(config=current)
         if resolved is not None:
             typer.echo(f"Active model: {resolved.model} (source: {resolved.source})")
-            typer.echo(key_setup_hint(resolved.model, detect_context().shell))
+            _maybe_echo_key_hint(resolved.model)
         else:
             typer.echo(
                 "No provider API key env var found. Set one of "
