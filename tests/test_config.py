@@ -12,8 +12,8 @@ from shell_sensei.config import (
     ConfigError,
     config_path,
     detect_provider_from_env,
-    ensure_config,
     load_config,
+    provider_of,
     resolve_model,
     save_config,
 )
@@ -112,17 +112,33 @@ def test_load_config_os_error_raises_config_error(tmp_path: Path) -> None:
     assert str(directory_path) in str(exc_info.value)
 
 
-def test_ensure_config_missing_returns_no_model_without_writing(tmp_path: Path) -> None:
+def test_load_config_missing_returns_no_model_without_writing(tmp_path: Path) -> None:
     target = tmp_path / "shell-sensei" / "config.toml"
     assert not target.exists()
 
-    created = ensure_config(target)
-    assert created.model is None
+    loaded = load_config(target)
+    assert loaded.model is None
     assert not target.exists()
 
     save_config(AppConfig(model="anthropic/claude-haiku-4-5"), target)
-    reloaded = ensure_config(target)
+    reloaded = load_config(target)
     assert reloaded.model == "anthropic/claude-haiku-4-5"
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("openai/gpt-4o-mini", "openai"),
+        ("OpenAI/gpt-4o", "openai"),
+        ("openrouter/openai/gpt-4o", "openrouter"),
+        ("gemini/gemini-2.5-flash", "gemini"),
+        ("gpt-4o-mini", None),
+        ("/leading-slash", None),
+        ("   /blank-prefix", None),
+    ],
+)
+def test_provider_of(model: str, expected: str | None) -> None:
+    assert provider_of(model) == expected
 
 
 def test_save_config_without_model_raises(tmp_path: Path) -> None:

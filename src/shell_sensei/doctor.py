@@ -10,10 +10,12 @@ from typing import Literal
 
 from shell_sensei.config import (
     AUTO_DETECT_ENV_VARS,
+    PROVIDER_ENV_VARS,
     ConfigError,
     ResolvedModel,
     config_path,
     load_config,
+    provider_of,
     resolve_model,
 )
 from shell_sensei.context import detect_context
@@ -22,18 +24,8 @@ from shell_sensei.models import AppConfig
 
 CheckStatus = Literal["ok", "warn", "error"]
 
-API_KEY_ENVS: dict[str, tuple[str, ...]] = {
-    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-    "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-    "openai": ("OPENAI_API_KEY",),
-    "anthropic": ("ANTHROPIC_API_KEY",),
-    "groq": ("GROQ_API_KEY",),
-    "openrouter": ("OPENROUTER_API_KEY",),
-    "deepseek": ("DEEPSEEK_API_KEY",),
-    "mistral": ("MISTRAL_API_KEY",),
-    "cohere": ("COHERE_API_KEY",),
-    "xai": ("XAI_API_KEY",),
-}
+# Kept as a doctor-facing alias so existing imports keep working.
+API_KEY_ENVS: dict[str, tuple[str, ...]] = PROVIDER_ENV_VARS
 
 
 @dataclass(frozen=True)
@@ -63,10 +55,10 @@ class DoctorReport:
 
 def api_key_envs_for_model(model: str) -> tuple[str, ...]:
     """Return known API-key environment variable names for a litellm provider/model string."""
-    if "/" not in model:
+    provider = provider_of(model)
+    if provider is None:
         return ()
-    provider = model.split("/", 1)[0].strip().lower()
-    return API_KEY_ENVS.get(provider, ())
+    return PROVIDER_ENV_VARS.get(provider, ())
 
 
 def key_setup_hint(model: str, shell: str) -> str:
@@ -223,19 +215,15 @@ def run_doctor(
     config_path_override: Path | None = None,
     *,
     ping: Callable[[str], None] | None = None,
-    model_override: str | None = None,
 ) -> DoctorReport:
     """Run all diagnostic checks without logging secrets or pinging without credentials.
 
-    The active model follows the standard resolution order (override > saved
-    config > env auto-detection); the report shows which provider won and why.
+    The active model follows the standard resolution order (saved config >
+    env auto-detection); the report shows which provider won and why.
     """
     resolved_path = config_path_override if config_path_override is not None else config_path()
     cfg, config_check = _check_config(resolved_path)
-    try:
-        resolved = resolve_model(model_override, cfg)
-    except ValueError:
-        resolved = None
+    resolved = resolve_model(None, cfg)
     matched_var, api_key_check = _check_api_key(cfg, resolved)
     model_check = _check_model(cfg, resolved, matched_var, ping)
     env_check = _check_environment()

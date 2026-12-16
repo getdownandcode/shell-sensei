@@ -12,7 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from shell_sensei.config import AUTO_DETECT_ENV_VARS, ConfigError, load_config, resolve_model
+from shell_sensei.config import (
+    AUTO_DETECT_ENV_VARS,
+    ConfigError,
+    load_config,
+    provider_of,
+    resolve_model,
+)
 from shell_sensei.context import detect_context
 from shell_sensei.llm import LLMError, propose_command
 from shell_sensei.models import CommandSuggestion, Context, Verdict
@@ -306,14 +312,9 @@ def format_report(report: EvalReport) -> str:
     return "\n".join(lines)
 
 
-def _provider_of(model: str) -> str:
-    """Return the provider prefix of a litellm model string ('unknown' if bare)."""
-    return model.split("/", 1)[0] if "/" in model else "unknown"
-
-
 def format_markdown_report(report: EvalReport, *, run_date: str) -> str:
     """Render an EvalReport as the committed baseline document (docs/eval-results.md)."""
-    provider = _provider_of(report.model)
+    provider = provider_of(report.model) or "unknown"
     pct = report.accuracy * 100.0
     counts = report.level_counts
     lines = [
@@ -441,7 +442,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json_out is not None:
         payload: dict[str, Any] = {
             "model": report.model,
-            "provider": _provider_of(report.model),
+            "provider": provider_of(report.model) or "unknown",
             "date": datetime.now(timezone.utc).date().isoformat(),
             "total": report.total,
             "passed": report.passed_count,

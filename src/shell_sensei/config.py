@@ -38,12 +38,25 @@ SUGGESTED_MODELS: dict[str, str] = {
     "groq": "groq/openai/gpt-oss-20b",
 }
 
+# Known provider -> API-key environment variable names (in preference order).
+# Shared by auto-detection, doctor diagnostics, and setup hints.
+PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "groq": ("GROQ_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "mistral": ("MISTRAL_API_KEY",),
+    "cohere": ("COHERE_API_KEY",),
+    "xai": ("XAI_API_KEY",),
+}
+
 # Auto-detection order: (provider, env vars that select it). First found wins.
-AUTO_DETECT_PROVIDERS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("gemini", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
-    ("openai", ("OPENAI_API_KEY",)),
-    ("anthropic", ("ANTHROPIC_API_KEY",)),
-    ("groq", ("GROQ_API_KEY",)),
+AUTO_DETECT_PROVIDERS: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
+    (provider, PROVIDER_ENV_VARS[provider])
+    for provider in ("gemini", "openai", "anthropic", "groq")
 )
 
 AUTO_DETECT_ENV_VARS: tuple[str, ...] = tuple(
@@ -116,26 +129,8 @@ def save_config(config: AppConfig, path: Path | None = None) -> Path:
     return target
 
 
-def ensure_config(path: Path | None = None) -> AppConfig:
-    """Load the existing config, or return a model-less config without writing a file.
-
-    Unlike earlier versions this never invents a default provider: persisting a
-    model happens only when the user runs ``sensei config``.
-    """
-    target = path if path is not None else config_path()
-    try:
-        exists = target.exists()
-    except OSError as exc:
-        reason = exc.strerror or type(exc).__name__
-        raise ConfigError(f"Could not access config file '{target}': {reason}.") from exc
-
-    if not exists:
-        return AppConfig()
-    return load_config(target)
-
-
-def _provider_of(model: str) -> str | None:
-    """Return the litellm provider prefix of a model string, if it has one."""
+def provider_of(model: str) -> str | None:
+    """Return the lowercased litellm provider prefix of a model string, if it has one."""
     if "/" not in model:
         return None
     return model.split("/", 1)[0].strip().lower() or None
@@ -168,11 +163,11 @@ def resolve_model(
         resolved = flag_model.strip()
         if not resolved:
             raise ValueError("Model name must not be empty")
-        return ResolvedModel(model=resolved, source="flag", provider=_provider_of(resolved))
+        return ResolvedModel(model=resolved, source="flag", provider=provider_of(resolved))
 
     if config is not None and config.model:
         return ResolvedModel(
-            model=config.model, source="config", provider=_provider_of(config.model)
+            model=config.model, source="config", provider=provider_of(config.model)
         )
 
     detected = detect_provider_from_env(environ)

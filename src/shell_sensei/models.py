@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+RiskLevel = Literal["safe", "caution", "blocked"]
+
 
 class Context(BaseModel):
     """Runtime environment details passed to the LLM and safety gate."""
@@ -37,7 +39,7 @@ class CommandSuggestion(BaseModel):
 class Verdict(BaseModel):
     """Deterministic safety classification for a shell command."""
 
-    level: Literal["safe", "caution", "blocked"]
+    level: RiskLevel
     reasons: list[str] = Field(default_factory=list)
     touches_sensitive_data: bool = False
 

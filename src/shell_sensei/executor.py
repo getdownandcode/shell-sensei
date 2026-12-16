@@ -15,6 +15,11 @@ from typing import IO, Any
 from shell_sensei.models import ExecutionResult
 
 
+def _truncation_marker(omitted: int) -> bytes:
+    """Return the banner inserted between the kept head and tail of truncated output."""
+    return f"\n... [truncated {omitted} bytes] ...\n".encode()
+
+
 def truncate_head_tail(text: str, max_bytes: int) -> tuple[str, bool]:
     """Keep the beginning and end of text within max_bytes (UTF-8 safe)."""
     raw = text.encode("utf-8")
@@ -23,9 +28,10 @@ def truncate_head_tail(text: str, max_bytes: int) -> tuple[str, bool]:
     if max_bytes <= 0:
         return "", True
 
-    # Iteratively settle on the omitted count so the combined string never exceeds max_bytes.
+    # Reserve room for the marker, split the remaining budget between head and tail,
+    # then make one correction pass for the final omitted count and any excess.
     omitted = len(raw) - max_bytes
-    marker = f"\n... [truncated {omitted} bytes] ...\n".encode()
+    marker = _truncation_marker(omitted)
     if len(marker) >= max_bytes:
         return raw[:max_bytes].decode("utf-8", errors="ignore"), True
 
@@ -36,7 +42,7 @@ def truncate_head_tail(text: str, max_bytes: int) -> tuple[str, bool]:
     head_bytes = raw[:head_len]
     tail_bytes = raw[len(raw) - tail_len :] if tail_len > 0 else b""
     actual_omitted = max(0, len(raw) - len(head_bytes) - len(tail_bytes))
-    marker = f"\n... [truncated {actual_omitted} bytes] ...\n".encode()
+    marker = _truncation_marker(actual_omitted)
 
     if len(head_bytes) + len(marker) + len(tail_bytes) > max_bytes:
         excess = len(head_bytes) + len(marker) + len(tail_bytes) - max_bytes
@@ -50,7 +56,9 @@ def truncate_head_tail(text: str, max_bytes: int) -> tuple[str, bool]:
     return f"{head}{marker.decode('utf-8')}{tail}", True
 
 
-def _build_popen_spec(command: str, shell: str, cwd: str | None) -> tuple[Any, dict[str, Any]]:
+def _build_popen_spec(
+    command: str, shell: str, cwd: str | None
+) -> tuple[str | list[str], dict[str, Any]]:
     """Build cross-platform Popen arguments for the detected user shell."""
     kwargs: dict[str, Any] = {
         "stdout": subprocess.PIPE,

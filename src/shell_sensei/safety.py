@@ -11,11 +11,8 @@ import os
 import re
 import shlex
 from dataclasses import dataclass
-from typing import Literal
 
-from shell_sensei.models import Context, Verdict
-
-RiskLevel = Literal["safe", "caution", "blocked"]
+from shell_sensei.models import Context, RiskLevel, Verdict
 
 # ---------------------------------------------------------------------------
 # Rule tables (plain data structures for easy auditing and extension)
@@ -150,6 +147,30 @@ CAUTION_COMMANDS: frozenset[str] = frozenset(
 )
 
 SHELL_INTERPRETERS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+
+# Commands whose occurrences after xargs are recursively classified as inner commands.
+XARGS_COMMANDS: frozenset[str] = frozenset(
+    {
+        "bash",
+        "chmod",
+        "chown",
+        "cp",
+        "dd",
+        "docker",
+        "eval",
+        "find",
+        "fish",
+        "git",
+        "mv",
+        "node",
+        "python",
+        "python3",
+        "rm",
+        "sh",
+        "tee",
+        "zsh",
+    }
+)
 
 # Inline-code flags for interpreters whose -c/-e argument runs arbitrary code.
 INTERPRETER_INLINE_FLAGS: dict[str, frozenset[str]] = {
@@ -890,28 +911,12 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
             return Verdict(level="caution", reasons=[*reasons, f"Executes inline {cmd} code"])
 
     if cmd == "xargs":
-        exec_bases = {
-            "rm",
-            "sh",
-            "bash",
-            "zsh",
-            "fish",
-            "python",
-            "python3",
-            "node",
-            "cp",
-            "mv",
-            "dd",
-            "git",
-            "docker",
-            "eval",
-            "chmod",
-            "chown",
-            "tee",
-            "find",
-        }
         target_idx = next(
-            (i for i, t in enumerate(unwrapped) if i > 0 and _base_command_name(t) in exec_bases),
+            (
+                i
+                for i, t in enumerate(unwrapped)
+                if i > 0 and _base_command_name(t) in XARGS_COMMANDS
+            ),
             None,
         )
         if target_idx is not None:
