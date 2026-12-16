@@ -901,6 +901,65 @@ def test_multiword_prompt_preserves_embedded_flags(monkeypatch: pytest.MonkeyPat
     assert seen_prompts == ["find files -name *.py"]
 
 
+def test_root_option_value_matching_subcommand_name_stays_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    seen: list[tuple[str, str]] = []
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        seen.append((prompt, model))
+        return CommandSuggestion(command="ls", explanation="List.", reads_only=True)
+
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "Done.")
+
+    result = runner.invoke(cli.app, ["--model", "config", "list", "files"])
+    assert result.exit_code == 0
+    assert seen == [("list files", "config")]
+
+
+def test_subcommand_routing_with_inline_root_option(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_path = tmp_path / "config.toml"
+    monkeypatch.setattr(cli, "load_config", lambda *a, **kw: AppConfig(model="openai/gpt-4o-mini"))
+    monkeypatch.setattr(cli, "config_path", lambda: fake_path)
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+
+    result = runner.invoke(cli.app, ["--model=openai/gpt-4o-mini", "config", "--show"])
+    assert result.exit_code == 0
+    assert "Config path:" in result.output
+    assert str(fake_path) in result.output
+
+
+def test_double_dash_separator_routes_prompt_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    seen_prompts: list[str] = []
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        seen_prompts.append(prompt)
+        return CommandSuggestion(command="ls", explanation="List.", reads_only=True)
+
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "Done.")
+
+    result = runner.invoke(cli.app, ["--", "list", "files"])
+    assert result.exit_code == 0
+    assert seen_prompts == ["list files"]
+
+
 def test_config_show_error_and_doctor_edge_cases(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

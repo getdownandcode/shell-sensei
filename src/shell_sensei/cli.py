@@ -42,14 +42,38 @@ from shell_sensei.ui import (
 class _PromptOrSubcommandGroup(TyperGroup):
     """Route known subcommands normally and pass remaining positional args as prompt words."""
 
+    def _first_positional(self, ctx: Any, args: list[str]) -> str | None:
+        """Return the first positional argument, skipping root options and their values."""
+        value_opts = {
+            opt
+            for param in self.get_params(ctx)
+            if not getattr(param, "is_flag", False)
+            for opt in (*getattr(param, "opts", ()), *getattr(param, "secondary_opts", ()))
+        }
+        idx = 0
+        while idx < len(args):
+            arg = args[idx]
+            if arg == "--":
+                return args[idx + 1] if idx + 1 < len(args) else None
+            if arg in value_opts:
+                idx += 2
+                continue
+            is_inline_value = any(
+                (opt.startswith("--") and arg.startswith(f"{opt}="))
+                or (len(opt) == 2 and arg.startswith(opt) and len(arg) > 2)
+                for opt in value_opts
+            )
+            if is_inline_value or (arg.startswith("-") and arg != "-"):
+                idx += 1
+                continue
+            return arg
+        return None
+
     def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
-        rest = super().parse_args(ctx, args)
-        if ctx._protected_args:
-            cmd_name = ctx._protected_args[0]
-            if self.get_command(ctx, cmd_name) is None:
-                ctx.args = [*ctx._protected_args, *ctx.args]
-                ctx._protected_args = []
-        return rest
+        first = self._first_positional(ctx, args)
+        if first is not None and self.get_command(ctx, first) is not None:
+            return super().parse_args(ctx, args)
+        return super(TyperGroup, self).parse_args(ctx, args)
 
 
 app = typer.Typer(
