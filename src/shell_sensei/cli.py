@@ -101,13 +101,18 @@ def _no_model_message() -> str:
     )
 
 
-def _start_session(model_opt: str | None) -> str:
-    """Load config, resolve the active model, and print the startup banner once."""
+def _load_config_or_exit() -> AppConfig:
+    """Load the saved config, reporting any config error and exiting with code 1."""
     try:
-        cfg = load_config(config_path())
+        return load_config(config_path())
     except ConfigError as exc:
         print_error(str(exc))
         raise typer.Exit(code=1) from exc
+
+
+def _start_session(model_opt: str | None) -> str:
+    """Load config, resolve the active model, and print the startup banner once."""
+    cfg = _load_config_or_exit()
 
     try:
         resolved = resolve_model(model_opt, cfg)
@@ -262,23 +267,20 @@ def _run_interactive_workflow(
 
 def _save_validated_model(value: str) -> None:
     """Validate a model via AppConfig, persist it, and display env-var setup instructions."""
+    model_str = value.strip()
     try:
-        validated = AppConfig(model=value)
+        validated = AppConfig(model=model_str)
     except ValidationError as exc:
         msg = exc.errors()[0]["msg"] if exc.errors() else "invalid model"
         print_error(f"Invalid model: {msg}")
         raise typer.Exit(code=1) from exc
 
     try:
-        saved_path = save_config(validated) or config_path()
+        saved_path = save_config(validated)
     except ConfigError as exc:
         print_error(str(exc))
         raise typer.Exit(code=1) from exc
 
-    model_str = validated.model
-    if model_str is None:  # AppConfig(model=<str>) above guarantees a value; stay type-safe.
-        print_error("Invalid model: model must not be empty")
-        raise typer.Exit(code=1)
     typer.echo(f"Saved model '{model_str}' to {saved_path}")
     _maybe_echo_key_hint(model_str)
     typer.echo("Test your setup with: sensei doctor")
@@ -406,11 +408,7 @@ def config(
         raise typer.Exit(code=1)
 
     if show:
-        try:
-            current = load_config(config_path())
-        except ConfigError as exc:
-            print_error(str(exc))
-            raise typer.Exit(code=1) from exc
+        current = _load_config_or_exit()
         typer.echo(f"Config path: {config_path()}")
         typer.echo(f"Model: {current.model or '(none saved - auto-detects from env vars)'}")
         resolved = resolve_model(config=current)
@@ -429,26 +427,14 @@ def config(
         _save_validated_model(model)
         raise typer.Exit(code=0)
 
-    try:
-        current = load_config(config_path())
-    except ConfigError as exc:
-        print_error(str(exc))
-        raise typer.Exit(code=1) from exc
-
+    current = _load_config_or_exit()
     typer.echo(f"Current config ({config_path()}): model={current.model or '(none saved)'}")
-    if current.model is not None:
-        value = str(
-            typer.prompt(
-                "Model (provider/model, e.g. gemini/gemini-2.5-flash or openai/gpt-4o-mini)",
-                default=current.model,
-            )
+    value = str(
+        typer.prompt(
+            "Model (provider/model, e.g. gemini/gemini-2.5-flash or openai/gpt-4o-mini)",
+            default=current.model,
         )
-    else:
-        value = str(
-            typer.prompt(
-                "Model (provider/model, e.g. gemini/gemini-2.5-flash or openai/gpt-4o-mini)"
-            )
-        )
+    )
     _save_validated_model(value)
     raise typer.Exit(code=0)
 
