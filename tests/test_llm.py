@@ -214,10 +214,85 @@ def test_propose_command_raises_llm_error_after_second_invalid_response(
         return "definitely not valid json"
 
     monkeypatch.setattr(llm, "_call_model", fake_call)
-    with pytest.raises(LLMError):
+    with pytest.raises(LLMError) as exc_info:
         propose_command("list files", _sample_ctx(), "gemini/gemini-3.5-flash-lite")
 
     assert call_count == 2
+    assert exc_info.value.kind == "validation"
+    message = str(exc_info.value)
+    assert "failed validation after retry" in message
+    assert "JSONDecodeError" in message
+    assert "No command was run" in message
+    assert "no further model calls" in message
+
+
+def test_propose_command_reports_schema_rejection_after_retry_and_distinguishes_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def fake_multiline(model: str, messages: list[dict[str, str]]) -> str:
+        nonlocal calls
+        calls += 1
+        return json.dumps(
+            {
+                "command": "ls\nrm -rf /",
+                "explanation": "Two commands.",
+                "reads_only": False,
+                "clarification": None,
+                "flag_breakdown": None,
+            }
+        )
+
+    monkeypatch.setattr(llm, "_call_model", fake_multiline)
+    with pytest.raises(LLMError) as validation_exc:
+        propose_command("list files", _sample_ctx(), "openai/gpt-4o-mini")
+
+    assert calls == 2
+    assert validation_exc.value.kind == "validation"
+    assert "ValidationError" in str(validation_exc.value)
+    assert "single line" in str(validation_exc.value)
+    assert "rate limit" not in str(validation_exc.value).lower()
+
+    rate_calls = 0
+
+    def fake_rate_limit(model: str, messages: list[dict[str, str]]) -> str:
+        nonlocal rate_calls
+        rate_calls += 1
+        kind, msg = llm._classify_error(RuntimeError("429 RESOURCE_EXHAUSTED"), model)
+        raise LLMError(msg, kind=kind)
+
+    monkeypatch.setattr(llm, "_call_model", fake_rate_limit)
+    with pytest.raises(LLMError) as rate_exc:
+        propose_command("list files", _sample_ctx(), "openai/gpt-4o-mini")
+
+    assert rate_calls == 1
+    assert rate_exc.value.kind == "rate_limit"
+    assert "rate limit or quota" in str(rate_exc.value).lower()
+    assert "--model" in str(rate_exc.value)
+    assert "failed validation" not in str(rate_exc.value).lower()
+
+
+def test_propose_command_propagates_rate_limit_on_retry_without_validation_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return "not json"
+        kind, msg = llm._classify_error(RuntimeError("429 Too Many Requests"), model)
+        raise LLMError(msg, kind=kind)
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    with pytest.raises(LLMError) as exc_info:
+        propose_command("list files", _sample_ctx(), "openai/gpt-4o-mini")
+
+    assert calls == 2
+    assert exc_info.value.kind == "rate_limit"
+    assert "failed validation" not in str(exc_info.value).lower()
 
 
 def test_propose_command_does_not_retry_transport_or_auth_errors(
@@ -345,15 +420,17 @@ def test_call_model_handles_object_dict_empty_and_exception(
     assert _call_model("openai/gpt-4o-mini", [{"role": "user", "content": "hi"}]) == "dict ok"
 
     fake_litellm.completion = lambda **kw: {"choices": [{"message": {"content": "   "}}]}
-    with pytest.raises(LLMError):
+    with pytest.raises(LLMError) as empty_exc:
         _call_model("openai/gpt-4o-mini", [{"role": "user", "content": "hi"}])
+    assert empty_exc.value.kind == "empty_response"
 
     def raise_rate(**kw: Any) -> Any:
         raise RuntimeError("429 rate limit")
 
     fake_litellm.completion = raise_rate
-    with pytest.raises(LLMError, match="rate"):
+    with pytest.raises(LLMError, match="rate") as rate_exc:
         _call_model("openai/gpt-4o-mini", [{"role": "user", "content": "hi"}])
+    assert rate_exc.value.kind == "rate_limit"
 
 
 def test_call_model_forces_local_litellm_cost_map(monkeypatch: pytest.MonkeyPatch) -> None:

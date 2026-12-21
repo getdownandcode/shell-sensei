@@ -59,9 +59,10 @@ def test_help_flag() -> None:
 
 def test_no_args_shows_help() -> None:
     result = runner.invoke(cli.app, [])
-    assert "Usage:" in result.output
-    assert "doctor" in result.output
-    assert "config" in result.output
+    assert result.exit_code == 0
+    assert "Usage:" in result.stdout
+    assert "doctor" in result.stdout
+    assert "config" in result.stdout
 
 
 def test_flags_without_prompt_exits_one() -> None:
@@ -609,6 +610,7 @@ def test_propose_llm_error_with_key_set_never_echoes_secret(
 
 def test_command_failure_returns_exit_four(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_basic_env(monkeypatch)
+    run_calls = 0
     monkeypatch.setattr(
         cli,
         "propose_command",
@@ -618,25 +620,75 @@ def test_command_failure_returns_exit_four(monkeypatch: pytest.MonkeyPatch) -> N
             reads_only=True,
         ),
     )
+
+    def fake_run(*a: object, **kw: object) -> ExecutionResult:
+        nonlocal run_calls
+        run_calls += 1
+        return ExecutionResult(
+            returncode=2,
+            stdout="",
+            stderr="No such file\n",
+            combined_output="No such file\n",
+        )
+
+    monkeypatch.setattr(cli, "run_command", fake_run)
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "File not found.")
+
+    result = runner.invoke(cli.app, ["list", "missing"])
+    normalized = re.sub(r"\s+", " ", result.output).lower()
+    assert result.exit_code == 4
+    assert run_calls == 1
+    assert "file not found." in normalized
+    assert "exited with status 2" in normalized
+    assert "not retried" in normalized
+    assert "timed out" not in normalized
+    assert "interrupted" not in normalized
+
+
+def test_command_failure_with_raw_gives_local_guidance_without_model_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    run_calls = 0
     monkeypatch.setattr(
         cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(
+        "propose_command",
+        lambda prompt, ctx, model: CommandSuggestion(
+            command="ls missing",
+            explanation="List missing file.",
+            reads_only=True,
+        ),
+    )
+
+    def fake_run(*a: object, **kw: object) -> ExecutionResult:
+        nonlocal run_calls
+        run_calls += 1
+        return ExecutionResult(
             returncode=1,
             stdout="",
             stderr="No such file\n",
             combined_output="No such file\n",
-        ),
-    )
-    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "File not found.")
+        )
 
-    result = runner.invoke(cli.app, ["list", "missing"])
+    monkeypatch.setattr(cli, "run_command", fake_run)
+    monkeypatch.setattr(
+        cli,
+        "summarize_output",
+        lambda *a, **kw: pytest.fail("summarize_output must not run with --raw"),
+    )
+
+    result = runner.invoke(cli.app, ["--raw", "list", "missing"])
+    normalized = re.sub(r"\s+", " ", result.output).lower()
     assert result.exit_code == 4
-    assert "File not found." in result.output
+    assert run_calls == 1
+    assert "exited with status 1" in normalized
+    assert "review the output above" in normalized
+    assert "not retried" in normalized
 
 
 def test_command_interrupted_returns_exit_three(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_basic_env(monkeypatch)
+    run_calls = 0
     monkeypatch.setattr(
         cli,
         "propose_command",
@@ -646,17 +698,19 @@ def test_command_interrupted_returns_exit_three(monkeypatch: pytest.MonkeyPatch)
             reads_only=True,
         ),
     )
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(
+
+    def fake_run(*a: object, **kw: object) -> ExecutionResult:
+        nonlocal run_calls
+        run_calls += 1
+        return ExecutionResult(
             returncode=130,
             stdout="",
             stderr="",
             combined_output="",
             interrupted=True,
-        ),
-    )
+        )
+
+    monkeypatch.setattr(cli, "run_command", fake_run)
     monkeypatch.setattr(
         cli,
         "summarize_output",
@@ -664,7 +718,14 @@ def test_command_interrupted_returns_exit_three(monkeypatch: pytest.MonkeyPatch)
     )
 
     result = runner.invoke(cli.app, ["list", "files"])
+    normalized = re.sub(r"\s+", " ", result.output).lower()
     assert result.exit_code == 3
+    assert run_calls == 1
+    assert "interrupted" in normalized
+    assert "exit status 130" in normalized
+    assert "partial side effects may have occurred" in normalized
+    assert "not retried" in normalized
+    assert "timed out" not in normalized
 
 
 def test_summarize_llm_error_warns_and_preserves_command_exit_code(
@@ -880,6 +941,7 @@ def test_config_interactive_prompts_validates_and_saves(
 
 def test_command_timed_out_returns_exit_four(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_basic_env(monkeypatch)
+    run_calls = 0
     monkeypatch.setattr(
         cli,
         "propose_command",
@@ -889,21 +951,121 @@ def test_command_timed_out_returns_exit_four(monkeypatch: pytest.MonkeyPatch) ->
             reads_only=True,
         ),
     )
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(
+
+    def fake_run(*a: object, **kw: object) -> ExecutionResult:
+        nonlocal run_calls
+        run_calls += 1
+        return ExecutionResult(
             returncode=124,
             stdout="",
             stderr="",
             combined_output="",
             timed_out=True,
-        ),
+        )
+
+    monkeypatch.setattr(cli, "run_command", fake_run)
+    monkeypatch.setattr(
+        cli,
+        "summarize_output",
+        lambda *a, **kw: pytest.fail("summarize_output must not run when timed out"),
     )
-    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "Command timed out.")
 
     result = runner.invoke(cli.app, ["find", "everything"])
+    normalized = re.sub(r"\s+", " ", result.output).lower()
     assert result.exit_code == 4
+    assert run_calls == 1
+    assert "timed out" in normalized
+    assert "exit status 124" in normalized
+    assert "partial side effects may have occurred" in normalized
+    assert "not retried" in normalized
+    assert "not sent for summary" in normalized
+    assert "incomplete" not in normalized
+    assert "interrupted" not in normalized
+
+
+def test_cli_distinguishes_rate_limit_and_validation_errors_locally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shell_sensei import llm as llm_module
+
+    _patch_basic_env(monkeypatch, model="openai/gpt-4o-mini")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-real")
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: pytest.fail("run_command must not execute on proposal failure"),
+    )
+
+    rate_calls = 0
+
+    def fake_rate_call(model: str, messages: list[dict[str, str]]) -> str:
+        nonlocal rate_calls
+        rate_calls += 1
+        kind, msg = llm_module._classify_error(RuntimeError("429 quota exceeded"), model)
+        raise LLMError(msg, kind=kind)
+
+    monkeypatch.setattr(llm_module, "_call_model", fake_rate_call)
+    rate_result = runner.invoke(cli.app, ["list", "files"])
+    rate_text = re.sub(r"\s+", " ", rate_result.output).lower()
+    assert rate_result.exit_code == 1
+    assert rate_calls == 1
+    assert "rate limit or quota" in rate_text
+    assert "--model" in rate_text
+    assert "failed validation" not in rate_text
+
+    validation_calls = 0
+
+    def fake_bad_call(model: str, messages: list[dict[str, str]]) -> str:
+        nonlocal validation_calls
+        validation_calls += 1
+        return "not valid json"
+
+    monkeypatch.setattr(llm_module, "_call_model", fake_bad_call)
+    validation_result = runner.invoke(cli.app, ["list", "files"])
+    validation_text = re.sub(r"\s+", " ", validation_result.output).lower()
+    assert validation_result.exit_code == 1
+    assert validation_calls == 2
+    assert "failed validation after retry" in validation_text
+    assert "no further model calls" in validation_text
+    assert "rate limit" not in validation_text
+
+
+def test_cli_summarize_rate_limit_keeps_exit_code_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shell_sensei import llm as llm_module
+
+    _patch_basic_env(monkeypatch, model="openai/gpt-4o-mini")
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: CommandSuggestion(command="ls", explanation="List.", reads_only=True),
+    )
+    run_calls = 0
+
+    def fake_run(*a: object, **kw: object) -> ExecutionResult:
+        nonlocal run_calls
+        run_calls += 1
+        return ExecutionResult(returncode=0, stdout="a.txt\n", stderr="", combined_output="a.txt\n")
+
+    monkeypatch.setattr(cli, "run_command", fake_run)
+    llm_calls = 0
+
+    def fake_rate_call(model: str, messages: list[dict[str, str]]) -> str:
+        nonlocal llm_calls
+        llm_calls += 1
+        kind, msg = llm_module._classify_error(RuntimeError("429 Too Many Requests"), model)
+        raise LLMError(msg, kind=kind)
+
+    monkeypatch.setattr(llm_module, "_call_model", fake_rate_call)
+
+    result = runner.invoke(cli.app, ["list", "files"])
+    normalized = re.sub(r"\s+", " ", result.output).lower()
+    assert result.exit_code == 0
+    assert run_calls == 1
+    assert llm_calls == 1
+    assert "could not summarize output:" in normalized
+    assert "rate limit or quota" in normalized
 
 
 def test_multiword_prompt_preserves_embedded_flags(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1300,3 +1462,167 @@ def test_interactive_session_flags_and_failure_continue(
     assert seen_models == ["openai/gpt-4o-mini", "openai/gpt-4o-mini"]
     assert "-lh: human-readable long format" in result.output
     assert "dry-run" in result.output.lower()
+
+
+class _FakeStream:
+    """Minimal stream stub for testing terminal detection."""
+
+    def __init__(
+        self,
+        *,
+        is_tty: bool = False,
+        closed: bool = False,
+        error: Exception | None = None,
+    ) -> None:
+        self._is_tty = is_tty
+        self.closed = closed
+        self._error = error
+
+    def isatty(self) -> bool:
+        if self._error is not None:
+            raise self._error
+        return self._is_tty
+
+
+@pytest.mark.parametrize(
+    ("stdin_stream", "stdout_stream", "stderr_stream", "expected"),
+    [
+        (_FakeStream(is_tty=True), _FakeStream(is_tty=True), _FakeStream(is_tty=False), True),
+        (_FakeStream(is_tty=False), _FakeStream(is_tty=True), _FakeStream(is_tty=True), False),
+        (_FakeStream(is_tty=True), _FakeStream(is_tty=False), _FakeStream(is_tty=True), False),
+        (_FakeStream(is_tty=False), _FakeStream(is_tty=False), _FakeStream(is_tty=False), False),
+        (None, _FakeStream(is_tty=True), _FakeStream(is_tty=True), False),
+        (_FakeStream(is_tty=True, closed=True), _FakeStream(is_tty=True), None, False),
+        (
+            _FakeStream(error=OSError("bad descriptor")),
+            _FakeStream(is_tty=True),
+            _FakeStream(is_tty=True),
+            False,
+        ),
+        (
+            _FakeStream(is_tty=True),
+            _FakeStream(error=ValueError("closed")),
+            _FakeStream(is_tty=True),
+            False,
+        ),
+        (object(), _FakeStream(is_tty=True), _FakeStream(is_tty=True), False),
+    ],
+)
+def test_is_interactive_terminal_checks_stdin_and_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+    stdin_stream: object,
+    stdout_stream: object,
+    stderr_stream: object,
+    expected: bool,
+) -> None:
+    monkeypatch.setattr(sys, "stdin", stdin_stream)
+    monkeypatch.setattr(sys, "stdout", stdout_stream)
+    monkeypatch.setattr(sys, "stderr", stderr_stream)
+    assert cli._is_interactive_terminal() is expected
+
+
+def test_bare_invocation_starts_interactive_mode_on_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch, model="openai/gpt-4o-mini")
+    banner_calls = 0
+    propose_prompts: list[str] = []
+    run_commands: list[str] = []
+
+    def fake_banner() -> None:
+        nonlocal banner_calls
+        banner_calls += 1
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        propose_prompts.append(prompt)
+        return CommandSuggestion(command="ls", explanation="List files.", reads_only=True)
+
+    def fake_run(command: str, **kwargs: object) -> ExecutionResult:
+        run_commands.append(command)
+        return ExecutionResult(returncode=0, stdout="a.txt\n", stderr="", combined_output="a.txt\n")
+
+    monkeypatch.setattr(cli, "_is_interactive_terminal", lambda: True)
+    monkeypatch.setattr(cli, "print_banner", fake_banner)
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(cli, "run_command", fake_run)
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "summary text")
+
+    result = runner.invoke(cli.app, [], input="list files\nexit\n")
+    assert result.exit_code == 0
+    assert banner_calls == 1
+    assert propose_prompts == ["list files"]
+    assert run_commands == ["ls"]
+    assert "Interactive mode:" in result.output
+    assert "summary text" in result.output
+
+
+def test_bare_interactive_preserves_safety_gate_and_confirmations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    suggestions = [
+        CommandSuggestion(command="rm -rf /", explanation="Wipe disk.", reads_only=False),
+        CommandSuggestion(command="rm old.log", explanation="Delete log.", reads_only=False),
+        CommandSuggestion(command="rm old.log", explanation="Delete log again.", reads_only=False),
+    ]
+    confirm_calls: list[str] = []
+
+    def decline(cmd: str) -> bool:
+        confirm_calls.append(cmd)
+        return False
+
+    monkeypatch.setattr(cli, "_is_interactive_terminal", lambda: True)
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(cli, "propose_command", lambda *a, **kw: suggestions.pop(0))
+    monkeypatch.setattr(cli, "confirm_execution", decline)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: pytest.fail("blocked or declined commands must not execute"),
+    )
+
+    result = runner.invoke(
+        cli.app,
+        [],
+        input="wipe disk\ndelete old log\ndelete old log again\nexit\n",
+    )
+    assert result.exit_code == 0
+    assert "blocked" in result.output.lower()
+    assert confirm_calls == ["rm old.log", "rm old.log"]
+
+
+def test_bare_invocation_with_redirected_io_prints_help_without_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli, "_is_interactive_terminal", lambda: False)
+    monkeypatch.setattr(
+        cli,
+        "_run_interactive_workflow",
+        lambda *a, **kw: pytest.fail("interactive workflow must not start when redirected"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: pytest.fail("propose_command must not run when redirected"),
+    )
+
+    result = runner.invoke(cli.app, [])
+    assert result.exit_code == 0
+    assert "Usage:" in result.stdout
+    assert "doctor" in result.stdout
+    assert "config" in result.stdout
+
+
+def test_bare_subprocess_with_redirected_io_prints_help() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-m", "shell_sensei.cli"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Usage:" in proc.stdout
+    assert "doctor" in proc.stdout
+    assert "config" in proc.stdout

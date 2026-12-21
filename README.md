@@ -14,7 +14,7 @@ sensei doctor
 sensei --dry-run "show the current working directory"
 ```
 
-The dry run shows the proposed command and its safety verdict. Remove `--dry-run` when you want Shell Sensei to run it. Use `sensei --interactive` for multiple requests in one session.
+The dry run shows the proposed command and its safety verdict. Remove `--dry-run` when you want Shell Sensei to run it. Run `sensei` with no arguments at a terminal to start interactive mode (with redirected input or output, it prints help and exits). You can also pass `sensei --interactive` explicitly, including with session flags.
 
 ## How commands are handled
 

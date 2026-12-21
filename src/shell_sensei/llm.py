@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
@@ -95,8 +95,24 @@ def redact_secrets(text: str) -> str:
     return _LONG_TOKEN_RE.sub(_redact_long_token, result)
 
 
+LLMErrorKind = Literal[
+    "auth",
+    "rate_limit",
+    "timeout",
+    "network",
+    "model_not_found",
+    "empty_response",
+    "validation",
+    "generic",
+]
+
+
 class LLMError(RuntimeError):
     """Raised when an LLM request fails or returns unusable output."""
+
+    def __init__(self, message: str, *, kind: LLMErrorKind = "generic") -> None:
+        super().__init__(message)
+        self.kind: LLMErrorKind = kind
 
 
 def _scrub_env_secrets(text: str) -> str:
@@ -112,8 +128,8 @@ def _scrub_env_secrets(text: str) -> str:
     return scrubbed
 
 
-def _friendly_error_message(exc: Exception, model: str) -> str:
-    """Map provider/network exceptions to concise, actionable messages without leaking keys."""
+def _classify_error(exc: Exception, model: str) -> tuple[LLMErrorKind, str]:
+    """Classify provider/network exceptions into a kind and concise, secret-safe guidance."""
     combined = f"{type(exc).__name__} {exc}".lower()
 
     if any(
@@ -121,19 +137,27 @@ def _friendly_error_message(exc: Exception, model: str) -> str:
         for token in ("api key", "api_key", "authentication", "401", "403", "unauthorized")
     ):
         return (
+            "auth",
             "Missing or invalid API key. Set the provider API-key environment variable "
             "(e.g. GEMINI_API_KEY for Gemini, OPENAI_API_KEY for OpenAI); "
-            "never put keys in config."
+            "never put keys in config.",
         )
 
     if any(
         token in combined
         for token in ("rate", "429", "quota", "too many requests", "resource_exhausted", "capacity")
     ):
-        return f"LLM request was rate-limited or exceeded quota for '{model}'. Try again shortly."
+        return (
+            "rate_limit",
+            f"Provider rate limit or quota reached for '{model}'. "
+            "Wait before trying again, check your provider quota, or switch models with --model.",
+        )
 
     if any(token in combined for token in ("timeout", "timed out")):
-        return f"LLM request timed out for '{model}'. Check connectivity and try again."
+        return (
+            "timeout",
+            f"LLM request timed out for '{model}'. Check connectivity and try again.",
+        )
 
     if any(
         token in combined
@@ -154,8 +178,9 @@ def _friendly_error_message(exc: Exception, model: str) -> str:
         )
     ):
         return (
+            "network",
             f"Network error contacting the provider for '{model}'. "
-            "Check your connectivity and try again."
+            "Check your connectivity and try again.",
         )
 
     if "model" in combined and any(
@@ -171,12 +196,20 @@ def _friendly_error_message(exc: Exception, model: str) -> str:
             "no such model",
         )
     ):
-        return f"Model '{model}' was not found or is invalid. Check your configured model name."
+        return (
+            "model_not_found",
+            f"Model '{model}' was not found or is invalid. Check your configured model name.",
+        )
 
     detail = _scrub_env_secrets(str(exc).strip() or type(exc).__name__)
     if len(detail) > _MAX_GENERIC_ERROR_CHARS:
         detail = f"{detail[: _MAX_GENERIC_ERROR_CHARS - 3]}..."
-    return f"LLM request failed: {detail}"
+    return "generic", f"LLM request failed: {detail}"
+
+
+def _friendly_error_message(exc: Exception, model: str) -> str:
+    """Map provider/network exceptions to concise, actionable messages without leaking keys."""
+    return _classify_error(exc, model)[1]
 
 
 def _extract_content(response: Any) -> str:
@@ -199,7 +232,8 @@ def _call_model(model: str, messages: list[dict[str, str]]) -> str:
     try:
         import litellm
     except Exception as exc:
-        raise LLMError(_friendly_error_message(exc, model)) from exc
+        kind, message = _classify_error(exc, model)
+        raise LLMError(message, kind=kind) from exc
 
     # Some providers (e.g. Gemini) reject unsupported params like temperature; drop per-provider.
     litellm.drop_params = True
@@ -207,11 +241,12 @@ def _call_model(model: str, messages: list[dict[str, str]]) -> str:
     try:
         response = litellm.completion(model=model, messages=messages, temperature=0)
     except Exception as exc:
-        raise LLMError(_friendly_error_message(exc, model)) from exc
+        kind, message = _classify_error(exc, model)
+        raise LLMError(message, kind=kind) from exc
 
     content = _extract_content(response).strip()
     if not content:
-        raise LLMError(f"Model '{model}' returned an empty response.")
+        raise LLMError(f"Model '{model}' returned an empty response.", kind="empty_response")
     return content
 
 
@@ -243,6 +278,18 @@ def _parse_suggestion(raw: str) -> CommandSuggestion:
     return CommandSuggestion.model_validate(data)
 
 
+def _summarize_validation_error(err: ValueError) -> str:
+    """Format a bounded validation failure summary without leaking raw model output."""
+    if isinstance(err, ValidationError):
+        details = "; ".join(
+            f"{'.'.join(str(part) for part in item['loc']) or 'root'}: {item['msg']}"
+            for item in err.errors()
+        )
+        return _scrub_env_secrets(f"ValidationError: {details[:200]}")
+    first_line = str(err).splitlines()[0] if str(err) else ""
+    return _scrub_env_secrets(f"{type(err).__name__}: {first_line[:200]}")
+
+
 def propose_command(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
     """Ask the LLM to propose one shell command for the given request and environment."""
     user_payload = json.dumps({"context": ctx.model_dump(), "request": prompt})
@@ -255,15 +302,7 @@ def propose_command(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
     try:
         return _parse_suggestion(raw)
     except ValueError as first_err:
-        if isinstance(first_err, ValidationError):
-            details = "; ".join(
-                f"{'.'.join(str(part) for part in err['loc']) or 'root'}: {err['msg']}"
-                for err in first_err.errors()
-            )
-            err_summary = f"ValidationError: {details[:200]}"
-        else:
-            first_line = str(first_err).splitlines()[0] if str(first_err) else ""
-            err_summary = f"{type(first_err).__name__}: {first_line[:200]}"
+        err_summary = _summarize_validation_error(first_err)
         messages.append({"role": "assistant", "content": raw[:_MAX_RETRY_RAW_CHARS]})
         messages.append(
             {
@@ -279,9 +318,12 @@ def propose_command(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
     try:
         return _parse_suggestion(retry_raw)
     except ValueError as second_err:
+        second_summary = _summarize_validation_error(second_err)
         raise LLMError(
-            f"Model '{model}' returned invalid command JSON after retry "
-            f"({type(second_err).__name__})."
+            f"Proposal from '{model}' failed validation after retry ({second_summary}). "
+            "No command was run and no further model calls were made; "
+            "rephrase the request or try another model with --model.",
+            kind="validation",
         ) from second_err
 
 

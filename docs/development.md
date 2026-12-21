@@ -35,7 +35,8 @@ Resolution order (`config.resolve_model`): `--model` flag → saved `config.toml
 - Subcommands: `doctor`, `config`
 - Flags: `--dry-run` / `-n`, `--yes` / `-y`, `--raw`, `--explain`, `--model` / `-m`, `--interactive` / `-i`, `--version` / `-V`
 - `--yes` approves `caution` commands for the current request only. In interactive mode every line re-asks; `--dry-run`, `--raw`, `--explain`, and `--model` are the session flags shared across lines. `blocked` refuses under every flag, every time.
-- Interactive mode (`--interactive` / `-i`) runs a `sensei> ` loop and exits cleanly on `exit`, `quit`, EOF, or Ctrl-C. Per-request errors/blocked commands don't end the session.
+- Bare `sensei` (no arguments or flags) starts interactive mode when both stdin and stdout are terminals; when input or output is redirected, it prints help and exits `0`. Flags without a prompt (for example `--dry-run`) still exit `1`.
+- Interactive mode (bare `sensei` on a terminal, or `--interactive` / `-i`) runs a `sensei> ` loop and exits cleanly on `exit`, `quit`, EOF, or Ctrl-C. Per-request errors/blocked commands don't end the session.
 - Exit codes:
   - `0` success
   - `1` error (no model resolved, config/LLM/input failure, `doctor` error)

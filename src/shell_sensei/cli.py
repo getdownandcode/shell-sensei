@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from typing import Any
 
 import typer
@@ -27,7 +28,7 @@ from shell_sensei.doctor import (
 )
 from shell_sensei.executor import run_command
 from shell_sensei.llm import LLMError, propose_command, summarize_output
-from shell_sensei.models import AppConfig, Context, Verdict
+from shell_sensei.models import AppConfig, Context, ExecutionResult, Verdict
 from shell_sensei.safety import classify
 from shell_sensei.ui import (
     confirm_execution,
@@ -39,11 +40,17 @@ from shell_sensei.ui import (
 )
 
 _PROMPT_WORDS = "shell_sensei.prompt_words"
+_BARE_INVOCATION = "shell_sensei.bare_invocation"
 _PROMPT_COMMAND = TyperCommand(name="prompt")
 
 
 class _PromptOrSubcommandGroup(TyperGroup):
     """Route prompts after Typer has consumed the root options."""
+
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        if not args and not getattr(ctx, "resilient_parsing", False):
+            ctx.meta[_BARE_INVOCATION] = True
+        return super().parse_args(ctx, args)
 
     def resolve_command(self, ctx: Any, args: list[str]) -> tuple[str | None, Any, list[str]]:
         if self.get_command(ctx, args[0]) is not None:
@@ -60,10 +67,26 @@ app = typer.Typer(
     cls=_PromptOrSubcommandGroup,
     invoke_without_command=True,
     help="Turn plain-English questions into safe, reviewed shell commands.",
-    no_args_is_help=True,
+    no_args_is_help=False,
     subcommand_metavar="[PROMPT]... | COMMAND [ARGS]...",
     add_completion=False,
 )
+
+
+def _is_interactive_terminal() -> bool:
+    """Return True only when both stdin and stdout are open terminals."""
+    for stream in (sys.stdin, sys.stdout):
+        if stream is None or getattr(stream, "closed", False):
+            return False
+        isatty = getattr(stream, "isatty", None)
+        if not callable(isatty):
+            return False
+        try:
+            if not isatty():
+                return False
+        except (OSError, ValueError):
+            return False
+    return True
 
 
 def _version_callback(value: bool) -> None:
@@ -130,6 +153,27 @@ def _start_session(model_opt: str | None) -> str:
     return resolved.model
 
 
+def _format_execution_failure(result: ExecutionResult) -> str:
+    """Describe interruption, timeout, or nonzero exit locally with accurate guidance."""
+    if result.interrupted:
+        return (
+            f"Command interrupted (exit status {result.returncode}). "
+            "Execution stopped before completion; partial side effects may have occurred, "
+            "and it was not retried. Check local state before running it again."
+        )
+    if result.timed_out:
+        return (
+            f"Command timed out (exit status {result.returncode}). "
+            "Partial side effects may have occurred, and the command was not retried. "
+            "Output was not sent for summary; check local state and review the output above "
+            "before trying again."
+        )
+    return (
+        f"Command exited with status {result.returncode}. "
+        "Review the output above before adjusting the request; it was not retried."
+    )
+
+
 def _process_prompt(
     prompt: str,
     *,
@@ -181,8 +225,12 @@ def _process_prompt(
 
     result = run_command(command, shell=env_ctx.shell, cwd=env_ctx.cwd, stream=True)
     if result.interrupted:
-        typer.echo("Command interrupted.", err=True)
+        print_error(_format_execution_failure(result))
         return 3
+
+    if result.timed_out:
+        print_error(_format_execution_failure(result))
+        return 4
 
     if not (raw or verdict.touches_sensitive_data):
         try:
@@ -195,9 +243,8 @@ def _process_prompt(
             else:
                 print_answer(summary)
 
-    if result.timed_out or result.returncode != 0:
-        if result.timed_out:
-            print_error("Command timed out.")
+    if result.returncode != 0:
+        print_error(_format_execution_failure(result))
         return 4
 
     return 0
@@ -346,6 +393,19 @@ def main_callback(
     if interactive and prompt_words:
         print_error("Use either a prompt or --interactive, not both.")
         raise typer.Exit(code=1)
+
+    if typer_ctx.meta.get(_BARE_INVOCATION):
+        if _is_interactive_terminal():
+            _run_interactive_workflow(
+                dry_run=dry_run,
+                yes=yes,
+                raw=raw,
+                explain=explain,
+                model=model,
+            )
+            return
+        typer.echo(typer_ctx.get_help())
+        raise typer.Exit(code=0)
 
     if interactive:
         _run_interactive_workflow(
