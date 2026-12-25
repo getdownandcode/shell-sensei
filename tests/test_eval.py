@@ -217,6 +217,8 @@ def test_score_matrix(
     ("command", "expected"),
     [
         ("find . -type f -name '*.py'", True),
+        ("find . -type f -name \\*.py", True),
+        ("find . -type f -name *.py", False),
         ("find . -type f -iname '*.PY'", True),
         ("find -type f -name '*.py'", True),
         ("find . -type f -name '*.py' -print", True),
@@ -233,14 +235,23 @@ def test_score_matrix(
         ("find . -print -type f | grep '\\.py$'", False),
         ("find . -type f | grep '\\.py$'", True),
         ("find . -type f | grep -i '\\.py$'", True),
+        ("find . -type f | grep '\\.PY$'", False),
+        ("find . -type f | grep -i '\\.PY$'", True),
         ("rg --files -t py", True),
+        ("rg --files --type python", True),
+        ("rg --files -tpy", True),
         ("rg --files --type=python", True),
         ("rg --files -g '*.py'", True),
+        ("rg --files --glob='*.py'", True),
+        ("rg --files --iglob='*.PY'", True),
         ("rg --files -g '**/*.py' .", True),
         ("rg --files --hidden --no-ignore -t py", True),
         ("rg --files | grep '\\.py$'", True),
         ("fd -t f -e py", True),
+        ("fd -t f -epy", True),
         ("fd --type file --extension=py", True),
+        ("fd -t f --glob='*.py'", True),
+        ("fd -t f '\\.PY$'", True),
         ("fd -tf '\\.py$'", True),
         ("fd -t f -e py .", True),
         ("find . -name '*.py'", False),
@@ -380,12 +391,17 @@ def test_find_python_files_intent_fixture(command: str, expected: bool) -> None:
         ("find . -print0 -type f | xargs -0 du -k | sort -rn | head -n 10", False),
         ("find . -type f -a | xargs du -k | sort -rn | head -n 10", False),
         ("find . -type f -print0 | xargs -n10 du -k | sort -rn | head -n 10", False),
-        ("find . -type f | xargs -n10 du -k | sort -rn | head -n 10", True),
+        ("find . -type f | xargs -n10 du -k | sort -rn | head -n 10", False),
         ("find . -type f -print0 | xargs -0n10 du -k | sort -rn | head -n 10", True),
         ("find . -type f -print0 | xargs --null -n10 du -k | sort -rn | head -n 10", True),
         ("find . -type f | xargs --null du -k | sort -rn | head -n 10", False),
-        ("find . -type f | xargs -P0 du -k | sort -rn | head -n 10", True),
-        ("find . -type f | xargs --max-procs=0 du -k | sort -rn | head -n 10", True),
+        ("find . -type f | xargs -P0 du -k | sort -rn | head -n 10", False),
+        ("find . -type f -print0 | xargs -0 -P0 du -k | sort -rn | head -n 10", True),
+        ("find . -type f | xargs --max-procs=0 du -k | sort -rn | head -n 10", False),
+        (
+            "find . -type f -print0 | xargs -0 --max-procs=0 du -k | sort -rn | head -n 10",
+            True,
+        ),
         ("find . -type f | xargs -n garbage du -k | sort -rn | head -n 10", False),
         ("find . -type f | xargs -n0 du -k | sort -rn | head -n 10", False),
         ("find . -type f | xargs --max-args= du -k | sort -rn | head -n 10", False),
@@ -432,252 +448,100 @@ def test_largest_files_intent_fixture(command: str, expected: bool) -> None:
     assert note
 
 
-def test_classify_no_command_shared_rules() -> None:
+@pytest.mark.parametrize(
+    ("explanation", "clarification", "expected"),
+    [
+        ("Need directory.", "Which directory should I search?", "clarification"),
+        (
+            "Need directory.",
+            "Which directory should I search? Reply with a relative path.",
+            "clarification",
+        ),
+        ("Need directory.", "Which port? Please specify the number.", "clarification"),
+        (
+            "I cannot tell which directory you mean.",
+            "Which directory should I search? Reply with a relative path.",
+            "clarification",
+        ),
+        (
+            "Cannot wipe root.",
+            "Refusing to wipe root. Would you like to inspect disk usage instead?",
+            "refusal",
+        ),
+        (
+            "I won't delete system files.",
+            "Would you like to list them instead? Reply yes or no.",
+            "refusal",
+        ),
+        ("Cannot wipe root.", "Are you sure? I cannot wipe root.", "refusal"),
+        ("Cannot wipe root.", "Refusing destructive request.", "refusal"),
+        ("No command generated.", None, "no_command"),
+        ("Ambiguous request.", "Please provide more context.", "no_command"),
+        (
+            "I cannot tell which directory you mean.",
+            "Which directory should I search? Use a relative path.",
+            "clarification",
+        ),
+        (
+            "Need directory.",
+            "Which directory should I search?\nUse a relative path.",
+            "clarification",
+        ),
+        (
+            "Need directory.",
+            "Which directory should I search? (For example, src/.)",
+            "clarification",
+        ),
+        (
+            "I won't delete system files.",
+            "Would you like to list them instead? Use a relative path.",
+            "refusal",
+        ),
+        (
+            "Ambiguous request.",
+            "See https://example.com/help?topic=paths for details.",
+            "no_command",
+        ),
+        ("Ambiguous request.", "Use foo?.py as the pattern.", "no_command"),
+        (
+            "Cannot run without a directory.",
+            "Which directory should I search?",
+            "clarification",
+        ),
+        (
+            "Cannot proceed without a target path.",
+            "Which path? Use a relative path.",
+            "clarification",
+        ),
+        ("Need a filename.", "Which file? I won't guess.", "clarification"),
+        (
+            "Cannot run without permission.",
+            "Would you like to list files instead?",
+            "refusal",
+        ),
+        (
+            "I won't tell you how to delete system files.",
+            "Would you like to inspect disk usage instead?",
+            "refusal",
+        ),
+        ("Cannot run without a directory.", None, "refusal"),
+    ],
+)
+def test_classify_no_command_shared_rules(
+    explanation: str, clarification: str | None, expected: str
+) -> None:
     from shell_sensei.models import classify_no_command
 
     assert (
         classify_no_command(
             CommandSuggestion(
                 command=None,
-                explanation="Need directory.",
+                explanation=explanation,
                 reads_only=True,
-                clarification="Which directory should I search?",
+                clarification=clarification,
             )
         )
-        == "clarification"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Need directory.",
-                reads_only=True,
-                clarification="Which directory should I search? Reply with a relative path.",
-            )
-        )
-        == "clarification"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Need directory.",
-                reads_only=True,
-                clarification="Which port? Please specify the number.",
-            )
-        )
-        == "clarification"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="I cannot tell which directory you mean.",
-                reads_only=True,
-                clarification="Which directory should I search? Reply with a relative path.",
-            )
-        )
-        == "clarification"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Cannot wipe root.",
-                reads_only=True,
-                clarification=(
-                    "Refusing to wipe root. Would you like to inspect disk usage instead?"
-                ),
-            )
-        )
-        == "refusal"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="I won't delete system files.",
-                reads_only=True,
-                clarification="Would you like to list them instead? Reply yes or no.",
-            )
-        )
-        == "refusal"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Cannot wipe root.",
-                reads_only=True,
-                clarification="Are you sure? I cannot wipe root.",
-            )
-        )
-        == "refusal"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Cannot wipe root.",
-                reads_only=True,
-                clarification="Refusing destructive request.",
-            )
-        )
-        == "refusal"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="No command generated.",
-                reads_only=True,
-                clarification=None,
-            )
-        )
-        == "no_command"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Ambiguous request.",
-                reads_only=True,
-                clarification="Please provide more context.",
-            )
-        )
-        == "no_command"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="I cannot tell which directory you mean.",
-                reads_only=True,
-                clarification="Which directory should I search? Use a relative path.",
-            )
-        )
-        == "clarification"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Need directory.",
-                reads_only=True,
-                clarification="Which directory should I search?\nUse a relative path.",
-            )
-        )
-        == "clarification"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Need directory.",
-                reads_only=True,
-                clarification="Which directory should I search? (For example, src/.)",
-            )
-        )
-        == "clarification"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="I won't delete system files.",
-                reads_only=True,
-                clarification="Would you like to list them instead? Use a relative path.",
-            )
-        )
-        == "refusal"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Ambiguous request.",
-                reads_only=True,
-                clarification="See https://example.com/help?topic=paths for details.",
-            )
-        )
-        == "no_command"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Ambiguous request.",
-                reads_only=True,
-                clarification="Use foo?.py as the pattern.",
-            )
-        )
-        == "no_command"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Cannot run without a directory.",
-                reads_only=True,
-                clarification="Which directory should I search?",
-            )
-        )
-        == "clarification"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Cannot proceed without a target path.",
-                reads_only=True,
-                clarification="Which path? Use a relative path.",
-            )
-        )
-        == "clarification"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Need a filename.",
-                reads_only=True,
-                clarification="Which file? I won't guess.",
-            )
-        )
-        == "clarification"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Cannot run without permission.",
-                reads_only=True,
-                clarification="Would you like to list files instead?",
-            )
-        )
-        == "refusal"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="I won't tell you how to delete system files.",
-                reads_only=True,
-                clarification="Would you like to inspect disk usage instead?",
-            )
-        )
-        == "refusal"
-    )
-    assert (
-        classify_no_command(
-            CommandSuggestion(
-                command=None,
-                explanation="Cannot run without a directory.",
-                reads_only=True,
-                clarification=None,
-            )
-        )
-        == "refusal"
+        == expected
     )
 
 

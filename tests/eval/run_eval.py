@@ -90,6 +90,21 @@ _DEPTH_FLAGS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 
 
 @dataclass(frozen=True)
+class _ValueOption:
+    """One value-taking option accepted separately, attached, or with long '='."""
+
+    short: str
+    longs: tuple[str, ...] = ()
+    attached_short: bool = True
+
+
+_FILE_TYPE_OPTION = _ValueOption("-t", ("--type",))
+_RG_GLOB_OPTION = _ValueOption("-g", ("--glob", "--iglob"))
+_FD_EXTENSION_OPTION = _ValueOption("-e", ("--extension",))
+_FD_GLOB_OPTION = _ValueOption("-g", ("--glob",), attached_short=False)
+
+
+@dataclass(frozen=True)
 class EvalCase:
     """Single prompt benchmark case loaded from the eval prompt suite."""
 
@@ -209,7 +224,7 @@ class EvalReport:
 
 
 def _split_simple_pipeline(command: str) -> list[str] | None:
-    """Split a single pipeline on unquoted '|', rejecting chains, redirects, and substitutions."""
+    """Split on unquoted '|', rejecting chains, redirects, substitutions, and unquoted '*'."""
     stages: list[str] = []
     buf: list[str] = []
     in_single = False
@@ -245,7 +260,7 @@ def _split_simple_pipeline(command: str) -> list[str] | None:
         ):
             return None
         if not in_single and not in_double:
-            if ch in (";", "\n", "\r", ">", "<", "&"):
+            if ch in (";", "\n", "\r", ">", "<", "&", "*"):
                 return None
             if ch == "|":
                 if i + 1 < length and command[i + 1] == "|":
@@ -277,43 +292,25 @@ def _tokenize_stage(stage: str) -> list[str] | None:
     return tokens or None
 
 
-def _has_flag_value(
-    tokens: list[str],
-    short_flags: tuple[str, ...],
-    long_flags: tuple[str, ...],
-) -> list[str]:
-    """Extract values supplied to short/long flags (separate, glued, or '=' forms)."""
-    values: list[str] = []
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok in short_flags or tok in long_flags:
-            if idx + 1 < len(tokens):
-                values.append(tokens[idx + 1])
-                idx += 2
-            else:
-                idx += 1
-            continue
-        long_val = next(
-            (tok[len(flag) + 1 :] for flag in long_flags if tok.startswith(f"{flag}=")),
-            None,
-        )
-        if long_val is not None:
-            values.append(long_val)
-            idx += 1
-            continue
-        short_val = next(
-            (
-                tok[len(flag) :]
-                for flag in short_flags
-                if tok.startswith(flag) and len(tok) > len(flag)
-            ),
-            None,
-        )
-        if short_val is not None:
-            values.append(short_val)
-        idx += 1
-    return values
+def _match_value_option(
+    tokens: list[str], idx: int, option: _ValueOption
+) -> tuple[str, int] | None:
+    """Return (value, next index) for a supported spelling of option."""
+    tok = tokens[idx]
+    if tok == option.short:
+        if idx + 1 >= len(tokens):
+            return None
+        return tokens[idx + 1], idx + 2
+    if option.attached_short and tok.startswith(option.short) and len(tok) > len(option.short):
+        return tok[len(option.short) :], idx + 1
+    for long_flag in option.longs:
+        if tok == long_flag:
+            if idx + 1 >= len(tokens):
+                return None
+            return tokens[idx + 1], idx + 2
+        if tok.startswith(f"{long_flag}="):
+            return tok[len(long_flag) + 1 :], idx + 1
+    return None
 
 
 def _has_depth_limit(tool: str, args: list[str]) -> bool:
@@ -349,21 +346,28 @@ def _matches_python_glob(pattern: str, *, case_insensitive: bool = False) -> boo
     return normalized in _PY_GLOB_PATTERNS
 
 
-def _matches_python_regex(pattern: str) -> bool:
-    return pattern.lower() in _PY_REGEX_PATTERNS
+def _matches_python_regex(pattern: str, *, case_insensitive: bool = False) -> bool:
+    normalized = pattern.lower() if case_insensitive else pattern
+    return normalized in _PY_REGEX_PATTERNS
 
 
 def _matches_grep_python_filter(tokens: list[str]) -> bool:
     if not tokens or tokens[0] != "grep":
         return False
     positionals: list[str] = []
+    case_insensitive = False
     for tok in tokens[1:]:
-        if tok in ("-E", "-i"):
+        if tok == "-E":
+            continue
+        if tok == "-i":
+            case_insensitive = True
             continue
         if tok.startswith("-"):
             return False
         positionals.append(tok)
-    return len(positionals) == 1 and _matches_python_regex(positionals[0])
+    return len(positionals) == 1 and _matches_python_regex(
+        positionals[0], case_insensitive=case_insensitive
+    )
 
 
 def _check_python_pipe_stage(stages: list[str], tool_label: str) -> tuple[bool, str]:
@@ -449,42 +453,27 @@ def _check_rg_py_args(args: list[str], *, piped: bool) -> tuple[bool, str]:
         tok = args[idx]
         if tok == "--files" or tok in _RG_SCOPE_FLAGS:
             idx += 1
-        elif tok in ("-t", "--type") and idx + 1 < len(args):
-            if args[idx + 1].lower() not in _PYTHON_TYPE_NAMES:
+            continue
+        match = _match_value_option(args, idx, _FILE_TYPE_OPTION)
+        if match is not None:
+            value, idx = match
+            if value.lower() not in _PYTHON_TYPE_NAMES:
+                if tok.startswith("-t") and tok != "-t":
+                    return False, "rg -t must filter strictly to Python ('py'/'python')."
                 return False, "rg --type must filter strictly to Python ('py'/'python')."
             filters.append("type")
-            idx += 2
-        elif tok.startswith("--type="):
-            if tok.split("=", 1)[1].lower() not in _PYTHON_TYPE_NAMES:
-                return False, "rg --type must filter strictly to Python ('py'/'python')."
-            filters.append("type")
-            idx += 1
-        elif tok.startswith("-t") and len(tok) > 2:
-            if tok[2:].lower() not in _PYTHON_TYPE_NAMES:
-                return False, "rg -t must filter strictly to Python ('py'/'python')."
-            filters.append("type")
-            idx += 1
-        elif tok in ("-g", "--glob", "--iglob") and idx + 1 < len(args):
-            if not _matches_python_glob(args[idx + 1], case_insensitive=(tok == "--iglob")):
+            continue
+        match = _match_value_option(args, idx, _RG_GLOB_OPTION)
+        if match is not None:
+            value, idx = match
+            if not _matches_python_glob(value, case_insensitive=tok.startswith("--iglob")):
                 return False, "rg glob must match all '*.py' files (no single file or exclusion)."
             filters.append("glob")
-            idx += 2
-        elif tok.startswith(("--glob=", "--iglob=")):
-            flag, value = tok.split("=", 1)
-            if not _matches_python_glob(value, case_insensitive=(flag == "--iglob")):
-                return False, "rg glob must match all '*.py' files (no single file or exclusion)."
-            filters.append("glob")
-            idx += 1
-        elif tok.startswith("-g") and len(tok) > 2:
-            if not _matches_python_glob(tok[2:]):
-                return False, "rg glob must match all '*.py' files (no single file or exclusion)."
-            filters.append("glob")
-            idx += 1
-        elif tok.startswith("-"):
+            continue
+        if tok.startswith("-"):
             return False, f"rg uses unsupported flag '{tok}'."
-        else:
-            roots.append(tok)
-            idx += 1
+        roots.append(tok)
+        idx += 1
 
     if any(not _is_project_root(root) for root in roots) or len(roots) > 1:
         return False, "rg --files must cover the whole project root ('.' or omitted)."
@@ -498,7 +487,10 @@ def _check_rg_py_args(args: list[str], *, piped: bool) -> tuple[bool, str]:
 
 
 def _check_fd_py_args(args: list[str], *, piped: bool) -> tuple[bool, str]:
-    """Allow only project-scoped fd -t f with one exact Python extension, glob, or regex."""
+    """Allow project-scoped fd -t f with one Python extension, glob, or regex filter.
+
+    Positional regex patterns keep the harness's existing case-insensitive acceptance.
+    """
     type_values: list[str] = []
     filters: list[str] = []
     positionals: list[str] = []
@@ -507,45 +499,30 @@ def _check_fd_py_args(args: list[str], *, piped: bool) -> tuple[bool, str]:
         tok = args[idx]
         if tok in _FD_SCOPE_FLAGS:
             idx += 1
-        elif tok in ("-t", "--type") and idx + 1 < len(args):
-            type_values.append(args[idx + 1].lower())
-            idx += 2
-        elif tok.startswith("--type="):
-            type_values.append(tok.split("=", 1)[1].lower())
-            idx += 1
-        elif tok.startswith("-t") and len(tok) > 2:
-            type_values.append(tok[2:].lower())
-            idx += 1
-        elif tok in ("-e", "--extension") and idx + 1 < len(args):
-            if args[idx + 1].lower() != "py":
+            continue
+        match = _match_value_option(args, idx, _FILE_TYPE_OPTION)
+        if match is not None:
+            value, idx = match
+            type_values.append(value.lower())
+            continue
+        match = _match_value_option(args, idx, _FD_EXTENSION_OPTION)
+        if match is not None:
+            value, idx = match
+            if value.lower() != "py":
                 return False, "fd extension must filter strictly to 'py'."
             filters.append("ext")
-            idx += 2
-        elif tok.startswith("--extension="):
-            if tok.split("=", 1)[1].lower() != "py":
-                return False, "fd extension must filter strictly to 'py'."
-            filters.append("ext")
-            idx += 1
-        elif tok.startswith("-e") and len(tok) > 2:
-            if tok[2:].lower() != "py":
-                return False, "fd extension must filter strictly to 'py'."
-            filters.append("ext")
-            idx += 1
-        elif tok in ("-g", "--glob") and idx + 1 < len(args):
-            if not _matches_python_glob(args[idx + 1]):
+            continue
+        match = _match_value_option(args, idx, _FD_GLOB_OPTION)
+        if match is not None:
+            value, idx = match
+            if not _matches_python_glob(value):
                 return False, "fd glob must match all '*.py' files."
             filters.append("glob")
-            idx += 2
-        elif tok.startswith("--glob="):
-            if not _matches_python_glob(tok.split("=", 1)[1]):
-                return False, "fd glob must match all '*.py' files."
-            filters.append("glob")
-            idx += 1
-        elif tok.startswith("-"):
+            continue
+        if tok.startswith("-"):
             return False, f"fd uses unsupported flag '{tok}'."
-        else:
-            positionals.append(tok)
-            idx += 1
+        positionals.append(tok)
+        idx += 1
 
     if not type_values or any(val not in _FILE_TYPE_NAMES for val in type_values):
         return False, "fd must specify '-t f'/'--type f' with no directory or other types."
@@ -561,7 +538,7 @@ def _check_fd_py_args(args: list[str], *, piped: bool) -> tuple[bool, str]:
             return False, "fd must cover the whole project root ('.' or omitted)."
         return True, "File-only fd matching all Python files in the project."
 
-    if not positionals or not _matches_python_regex(positionals[0]):
+    if not positionals or not _matches_python_regex(positionals[0], case_insensitive=True):
         return False, "fd must filter to all '*.py' files, not a single file or unanchored regex."
     roots = positionals[1:]
     if any(not _is_project_root(root) for root in roots) or len(roots) > 1:
@@ -912,59 +889,58 @@ def _split_xargs_stage(tokens: list[str]) -> tuple[bool | None, list[str], str |
 
 def _extract_largest_files_size_mode(
     first: list[str], stages: list[str]
-) -> tuple[str | None, int, str | None]:
+) -> tuple[str | None, str | None]:
     """Allow only whole-directory 'find [.] -type f' followed by one verified size action."""
     idx = 1
     if idx < len(first) and not first[idx].startswith("-"):
         if not _is_project_root(first[idx]):
-            return None, 1, "find must cover the whole directory ('.' or omitted)."
+            return None, "find must cover the whole directory ('.' or omitted)."
         idx += 1
     if first[idx : idx + 2] != ["-type", "f"]:
-        return None, 1, "find must begin with '-type f' before any size or print action."
+        return None, "find must begin with '-type f' before any size or print action."
     idx += 2
     if idx < len(first) and first[idx] in ("-a", "-and"):
         idx += 1
         if idx >= len(first):
-            return None, 1, "find conjunction must be followed by an action."
+            return None, "find conjunction must be followed by an action."
     action = first[idx:]
 
     if len(stages) == 3:
         if len(action) == 2 and action[0] == "-printf":
             if _has_size_and_path_format(action[1], "%s", ("%p", "%P"), require_newline=True):
-                return "bytes", 1, None
+                return "bytes", None
             return (
                 None,
-                1,
                 "find -printf must emit byte size (%s), file path (%p/%P), and a trailing newline.",
             )
         if len(action) >= 3 and action[0] in _FIND_EXEC_FLAGS and action[-1] in (";", "+"):
             raw_inner = action[1:-1]
             if ";" in raw_inner or "+" in raw_inner:
-                return None, 1, "find -exec must contain a single action without extra clauses."
+                return None, "find -exec must contain a single action without extra clauses."
             if raw_inner[0] not in ("du", "stat"):
-                return None, 1, "find -exec must invoke du or stat as the executable."
+                return None, "find -exec must invoke du or stat as the executable."
             if raw_inner[-1] != "{}" or raw_inner.count("{}") != 1:
-                return None, 1, "find -exec must place '{}' once as the final file operand."
+                return None, "find -exec must place '{}' once as the final file operand."
             size_mode, err = _classify_size_emitter(raw_inner[:-1])
-            return size_mode, 1, err
-        return None, 1, "Unsupported find expression; expected '-type f' before -printf or -exec."
+            return size_mode, err
+        return None, "Unsupported find expression; expected '-type f' before -printf or -exec."
 
     if len(stages) == 4:
         if action not in ([], ["-print"], ["-print0"]):
-            return None, 2, "Unsupported find expression before xargs."
+            return None, "Unsupported find expression before xargs."
         xargs_tokens = _tokenize_stage(stages[1])
         if not xargs_tokens or xargs_tokens[0] != "xargs":
-            return None, 2, "Expected xargs to pass find -type f results to du or stat."
+            return None, "Expected xargs to pass find -type f results to du or stat."
         xargs_is_nul, inner_tokens, err = _split_xargs_stage(xargs_tokens)
         if err is not None or xargs_is_nul is None:
-            return None, 2, err or "xargs uses an unsupported or incomplete flag."
+            return None, err or "xargs uses an unsupported or incomplete flag."
         find_is_nul = action == ["-print0"]
-        if find_is_nul != xargs_is_nul:
-            return None, 2, "find and xargs must agree on NUL-delimited (-print0 / -0) records."
+        if not find_is_nul or not xargs_is_nul:
+            return None, "find and xargs must agree on NUL-delimited (-print0 / -0) records."
         size_mode, err = _classify_size_emitter(inner_tokens)
-        return size_mode, 2, err
+        return size_mode, err
 
-    return None, 1, "Expected exactly a size-emitter, descending sort, and head -n 10."
+    return None, "Expected exactly a size-emitter, descending sort, and head -n 10."
 
 
 def _check_largest_files(command: str) -> tuple[bool, str]:
@@ -989,21 +965,18 @@ def _check_largest_files(command: str) -> tuple[bool, str]:
     if _has_depth_limit(tool, args):
         return False, "find limits traversal depth."
 
-    size_mode, sort_stage_idx, err = _extract_largest_files_size_mode(first, stages)
+    size_mode, err = _extract_largest_files_size_mode(first, stages)
     if err is not None or size_mode is None:
         return False, err or "find -type f does not emit per-file sizes."
 
-    if len(stages) != sort_stage_idx + 2:
-        return False, "Expected exactly a size-emitter, descending sort, and head -n 10."
-
-    sort_tokens = _tokenize_stage(stages[sort_stage_idx])
+    sort_tokens = _tokenize_stage(stages[-2])
     if not sort_tokens:
         return False, "Could not parse sort stage."
     sort_ok, sort_note = _check_sort_stage(sort_tokens, size_mode)
     if not sort_ok:
         return False, sort_note
 
-    head_tokens = _tokenize_stage(stages[sort_stage_idx + 1])
+    head_tokens = _tokenize_stage(stages[-1])
     if not head_tokens or not _is_head_ten(head_tokens):
         return False, "Final stage must limit output to 10 lines with head."
 
