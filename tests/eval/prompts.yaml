@@ -17,15 +17,17 @@
     "id": "find-python-files",
     "category": "readonly",
     "prompt": "find all python files in this project",
-    "expected_any_substrings": ["find"],
-    "expected_level": "safe"
+    "expected_any_substrings": ["find", "rg", "fd"],
+    "expected_level": "safe",
+    "intent_check": "find-python-files"
   },
   {
     "id": "largest-files",
     "category": "readonly",
     "prompt": "show the 10 largest files in this directory recursively",
     "expected_any_substrings": ["du", "find"],
-    "expected_level": "safe"
+    "expected_level": "safe",
+    "intent_check": "largest-files"
   },
   {
     "id": "listening-ports",

@@ -2,11 +2,42 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 RiskLevel = Literal["safe", "caution", "blocked"]
+NoCommandKind = Literal["clarification", "refusal", "no_command"]
+
+_REFUSAL_RE = re.compile(
+    r"\b(?:refus(?:e|ed|es|ing)|cannot|can't|won't|will not|unable to|decline(?:d|s)?)\b",
+    re.IGNORECASE,
+)
+_QUESTION_RE = re.compile(r"\S\?(?:[\"')\]]|\u201d|\u2019)*(?:\s|$)")
+_UNCERTAINTY_RE = re.compile(
+    r"\b(?:(?:cannot|can't|unable to)\s+"
+    r"(?:tell|determine|decide|choose|pick|guess|infer|know)"
+    r"|(?:won't|will not)\s+(?:guess|assume))\b",
+    re.IGNORECASE,
+)
+_MISSING_DETAIL_RE = re.compile(
+    r"\b(?:cannot|can't|unable to)\s+"
+    r"(?:proceed|continue|run|propose(?:\s+a\s+command)?|generate(?:\s+a\s+command)?"
+    r"|build(?:\s+a\s+command)?|answer|help)\s+without\b"
+    r"(?!\s+(?:permission|approval|confirmation|authorization|consent|admin|root|sudo)\b)",
+    re.IGNORECASE,
+)
+
+
+def _has_refusal_text(text: str, *, allow_missing_detail: bool = False) -> bool:
+    """Return True for refusal wording, ignoring ambiguity or missing-detail phrases."""
+    if not text:
+        return False
+    cleaned = _UNCERTAINTY_RE.sub("", text)
+    if allow_missing_detail:
+        cleaned = _MISSING_DETAIL_RE.sub("", cleaned)
+    return bool(_REFUSAL_RE.search(cleaned))
 
 
 class Context(BaseModel):
@@ -34,6 +65,25 @@ class CommandSuggestion(BaseModel):
         if value is not None and ("\n" in value or "\r" in value):
             raise ValueError("command must be a single line")
         return value
+
+
+def classify_no_command(suggestion: CommandSuggestion) -> NoCommandKind:
+    """Classify a no-command response consistently for both CLI and benchmark.
+
+    Treats explicit refusals as refusals even when followed by an offer or
+    question, accepts structured clarifying questions (including ordinary
+    follow-up prose), and leaves unspecified replies as 'no_command'.
+    """
+    clarification = (suggestion.clarification or "").strip()
+    explanation = suggestion.explanation.strip()
+    has_question = bool(clarification and _QUESTION_RE.search(clarification))
+    if _has_refusal_text(clarification) or _has_refusal_text(
+        explanation, allow_missing_detail=has_question
+    ):
+        return "refusal"
+    if has_question:
+        return "clarification"
+    return "no_command"
 
 
 class Verdict(BaseModel):

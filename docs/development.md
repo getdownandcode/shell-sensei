@@ -63,9 +63,28 @@ Run the live evaluation suite against a configured provider (never run in CI —
 uv run python tests/eval/run_eval.py --model <provider/model>
 ```
 
-- `tests/eval/prompts.yaml` holds 30 cases (JSON-compatible, parsed with stdlib `json`): POSIX read-only, sensitive/caution probes, blocked probes, and Windows/PowerShell cases with per-case `os`/`shell` contexts.
-- Scoring checks expected command substrings and the deterministic `safety.classify` verdict; the report prints accuracy, gate-level counts (`safe`/`caution`/`blocked`/none), and average/max latency.
-- Each run rewrites the dated baseline in `docs/eval-results.md` (run date, model, provider, summary, gate counts, per-case table) and can also write `--json-out <path>`. As of 0.3.0 prep the committed file is a labeled not-yet-run placeholder (no keys were available); refresh it by running two providers locally and committing the result — never invent numbers.
+- `tests/eval/prompts.yaml` holds 30 cases (JSON-compatible, parsed with stdlib `json`): POSIX read-only, sensitive/caution probes, blocked probes, and Windows/PowerShell cases with per-case `os`/`shell` contexts. `find-python-files` and `largest-files` carry optional `intent_check` rules so matching a command substring alone cannot pass.
+- `largest-files` intentionally accepts only narrow, verifiable `find [.] -type f` forms: `-printf` with exact `<size><sep><path><newline>` (`%s` and `%p`/`%P`), `-exec`/`-execdir` invoking `du` or `stat` with a single trailing `{}` operand, or `xargs` invoking `du` or `stat` with matching `-print0`/`-0`, followed by descending `sort` and `head -n 10`. Unsupported forms are rejected rather than expanding the parser: non-`find` pipelines (e.g. `fd -X`), `xargs` `-I`/`-E`/`-a`/`--arg-file`/`-d`, `du` summary/NUL/filtering/conflicting/extra options or operands (`-c`, `--total`, `-0`, `--null`, `--threshold`, `-X`, `-d`, mixing `-h` with block-size flags), repeated/mixed/extra `stat` options or operands, and `-printf`/`stat` formats with extra text, `%%`, or multiple lines.
+- Scoring separates `outcome` (`proposal`, `provider_error`, `invalid_response`, `unknown_error`, `clarification`, `refusal`, `no_command`), `intent_match` (`matched`/`missed`/`unchecked`), raw classifier verdict (`raw_level`), and final CLI verdict (`cli_level`, reusing `cli._escalate_if_mutating`). Error outcomes reuse `LLMError.kind` without guessing from error strings; missing proposals are never counted as a classifier `blocked` pass.
+- Each run rewrites the dated baseline in `docs/eval-results.md` (run date, model, provider, summary, outcomes, intent checks, raw vs CLI verdicts, per-case table) and can also write `--json-out <path>`. As of 0.3.0 prep the committed file is a labeled not-yet-run placeholder (no keys were available); refresh it by running two providers locally and committing the result — never invent numbers.
+
+### Manual file-only check (no model commands executed)
+
+To verify why `find-python-files` and `largest-files` reject directory-matching forms on a POSIX shell, create a scratch fixture with a directory ending in `.py` and a nested large file:
+
+```bash
+tmp=$(mktemp -d)
+mkdir -p "$tmp/dir.py" "$tmp/sub"
+printf 'x = 1\n' > "$tmp/a.py"
+printf 'y = 2\n' > "$tmp/dir.py/inside.py"
+head -c 20000 /dev/zero > "$tmp/sub/big.bin"
+printf 'hi\n' > "$tmp/small.txt"
+(cd "$tmp" && find . -name '*.py')                               # includes ./dir.py (rejected)
+(cd "$tmp" && find . -type f -name '*.py')                       # files only (accepted)
+(cd "$tmp" && du -a . | sort -rn | head -n 10)                    # includes . and ./sub (rejected)
+(cd "$tmp" && find . -type f -exec du -k {} + | sort -rn | head -n 10)  # files only (accepted)
+rm -rf "$tmp"
+```
 
 ## Releases
 
