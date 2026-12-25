@@ -37,10 +37,19 @@ from shell_sensei.models import (
     Verdict,
     classify_no_command,
 )
-from shell_sensei.recipes import RecipeError, load_recipes, preview_recipe
+from shell_sensei.recipes import (
+    RecipeError,
+    RecipeSaveRefused,
+    load_recipes,
+    preview_recipe,
+    preview_recipe_save,
+    save_recipe,
+)
 from shell_sensei.safety import classify
 from shell_sensei.ui import (
     confirm_execution,
+    confirm_recipe_save,
+    format_recipe_value,
     print_answer,
     print_banner,
     print_clarification,
@@ -83,7 +92,7 @@ app = typer.Typer(
 )
 recipes_app = typer.Typer(
     name="recipes",
-    help="List and preview local TOML recipes without executing them.",
+    help="List, preview, and save local TOML recipes without executing them.",
     no_args_is_help=True,
 )
 app.add_typer(recipes_app, name="recipes")
@@ -607,6 +616,45 @@ def recipes_preview(
         )
         print_error(f"Refusing blocked recipe command ({reasons}).")
         raise typer.Exit(code=2)
+
+
+@recipes_app.command("save")
+def recipes_save(
+    name: Annotated[
+        str,
+        typer.Argument(help="Literal recipe name to save under [recipes]."),
+    ],
+    command: Annotated[
+        str,
+        typer.Argument(help="Literal single-line command to save without executing it."),
+    ],
+    file: Annotated[
+        Path,
+        typer.Option("--file", help="Path to a local TOML recipe file."),
+    ],
+) -> None:
+    """Preview and explicitly confirm saving one literal recipe to a local TOML file."""
+    try:
+        preview = preview_recipe_save(name, command, file, detect_context())
+    except RecipeSaveRefused as exc:
+        print_error(str(exc))
+        raise typer.Exit(code=exc.exit_code) from exc
+    except RecipeError as exc:
+        print_error(str(exc))
+        raise typer.Exit(code=1) from exc
+
+    print_recipe_preview(preview.name, preview.command, preview.verdict, target=preview.path)
+    if not confirm_recipe_save(preview.path):
+        typer.echo("Cancelled; recipe not saved.")
+        raise typer.Exit(code=3)
+
+    try:
+        save_recipe(preview)
+    except RecipeError as exc:
+        print_error(str(exc))
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(f"Saved recipe to '{format_recipe_value(str(preview.path))}'.")
 
 
 def main() -> None:

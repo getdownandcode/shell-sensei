@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
+import pytest
 from rich.console import Console
 
 from shell_sensei.models import CommandSuggestion, Verdict
 from shell_sensei.ui import (
     ASCII_FALLBACK_BANNER,
     BANNER_LINES,
+    confirm_recipe_save,
+    format_recipe_value,
     print_answer,
     print_banner,
     print_clarification,
     print_command_plan,
     print_error,
+    print_recipe_preview,
 )
 
 
@@ -173,3 +178,42 @@ def test_print_command_plan_preserves_exact_layout_and_alignment() -> None:
         "              • -rf: recursive force\n"
         "\n"
     )
+
+
+def test_format_recipe_value_preserves_normal_printable_text() -> None:
+    assert format_recipe_value("git status -s") == "git status -s"
+    assert format_recipe_value("/tmp/recipes.toml") == "/tmp/recipes.toml"
+    assert format_recipe_value('echo "café" \\ ok') == 'echo "café" \\ ok'
+
+
+def test_format_recipe_value_escapes_nonprintable_and_edge_whitespace() -> None:
+    assert format_recipe_value("  echo\thi\x1b[31m\n") == "\\x20\\x20echo\\thi\\x1b[31m\\n"
+    assert format_recipe_value("hi ") == "hi\\x20"
+    assert format_recipe_value("a\\b\x1b") == "a\\\\b\\x1b"
+
+
+def test_print_recipe_preview_escapes_fields_and_optional_target() -> None:
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, color_system=None, width=120)
+    verdict = Verdict(level="caution", reasons=["Touches sensitive path"])
+
+    print_recipe_preview("recipe", "echo hi\t\x1b[31m", verdict, console, target=" lead.toml ")
+
+    output = buf.getvalue()
+    assert "echo hi\\t\\x1b[31m" in output
+    assert "\\x20lead.toml\\x20" in output
+    assert "Touches sensitive path" in output
+    assert "\x1b" not in output
+
+
+def test_confirm_recipe_save_escapes_target_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    prompts: list[str] = []
+
+    def fake_input(prompt: str) -> str:
+        prompts.append(prompt)
+        return "n"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+    assert confirm_recipe_save(Path(" lead.toml ")) is False
+    assert "\\x20lead.toml\\x20" in prompts[0]

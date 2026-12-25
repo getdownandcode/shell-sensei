@@ -82,6 +82,17 @@ class TOMLDecodeFailure(ValueError):
     """Raised when a TOML file has invalid syntax or text encoding."""
 
 
+def loads_toml(text: str) -> dict[str, Any]:
+    """Parse TOML text using the repo's stdlib tomllib or tomli backend."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise TOMLDecodeFailure("Invalid TOML syntax.") from exc
+    if not isinstance(data, dict):
+        raise TOMLDecodeFailure("Invalid TOML syntax.")
+    return data
+
+
 def read_toml_file(path: Path) -> dict[str, Any]:
     """Read and parse a TOML file using the repo's stdlib tomllib or tomli backend."""
     try:

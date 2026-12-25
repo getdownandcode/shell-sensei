@@ -15,6 +15,7 @@ from shell_sensei.config import ConfigError
 from shell_sensei.doctor import API_KEY_ENVS, CheckResult, DoctorReport
 from shell_sensei.llm import LLMError
 from shell_sensei.models import AppConfig, CommandSuggestion, Context, ExecutionResult
+from shell_sensei.recipes import load_recipes
 
 runner = CliRunner()
 
@@ -2118,6 +2119,208 @@ def test_recipes_error_cases_exit_one_and_require_file(tmp_path: Path) -> None:
     help_res = runner.invoke(cli.app, ["--help"])
     assert help_res.exit_code == 0
     assert "recipes" in help_res.stdout
+
+
+def test_recipes_save_previews_exact_values_and_writes_only_after_confirmation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    recipe_file = tmp_path / "recipes.toml"
+    name = 'café "status" \\'
+    command = 'echo "[bold]literal[/bold] \\\\"'
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+    for attr in (
+        "load_config",
+        "propose_command",
+        "summarize_output",
+        "run_command",
+        "print_banner",
+    ):
+        monkeypatch.setattr(cli, attr, lambda *a, **kw: pytest.fail("recipes must not use app"))
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: pytest.fail("recipes must not spawn subprocess")
+    )
+    monkeypatch.setattr(
+        subprocess, "Popen", lambda *a, **kw: pytest.fail("recipes must not spawn subprocess")
+    )
+
+    denied = runner.invoke(
+        cli.app,
+        ["recipes", "save", name, command, "--file", str(recipe_file)],
+        input="n\n",
+    )
+    assert denied.exit_code == 3
+    assert str(recipe_file) in denied.output
+    assert name in denied.output
+    assert command in denied.output
+    assert "Cancelled" in denied.output
+    assert not recipe_file.exists()
+
+    accepted = runner.invoke(
+        cli.app,
+        ["recipes", "save", name, command, "--file", str(recipe_file)],
+        input="y\n",
+    )
+    assert accepted.exit_code == 0
+    assert "Saved recipe" in accepted.output
+    assert load_recipes(recipe_file) == {name: command}
+
+
+def test_recipes_save_requires_confirmation_even_with_root_yes_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    recipe_file = tmp_path / "recipes.toml"
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+
+    result = runner.invoke(
+        cli.app,
+        ["--yes", "recipes", "save", "status", "git status -s", "--file", str(recipe_file)],
+        input="n\n",
+    )
+
+    assert result.exit_code == 3
+    assert "Save recipe" in result.output
+    assert not recipe_file.exists()
+
+
+@pytest.mark.parametrize("input_text", ["", "n\n", "no\n", "\n"])
+def test_recipes_save_denial_and_eof_cancel_safely(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, input_text: str
+) -> None:
+    recipe_file = tmp_path / "recipes.toml"
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+
+    result = runner.invoke(
+        cli.app,
+        ["recipes", "save", "status", "git status -s", "--file", str(recipe_file)],
+        input=input_text,
+    )
+
+    assert result.exit_code == 3
+    assert "Cancelled" in result.output
+    assert not recipe_file.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_recipes_save_interrupt_cancels_safely(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    recipe_file = tmp_path / "recipes.toml"
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+
+    def interrupt(_prompt: str) -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", interrupt)
+
+    result = runner.invoke(
+        cli.app,
+        ["recipes", "save", "status", "git status -s", "--file", str(recipe_file)],
+    )
+
+    assert result.exit_code == 3
+    assert "Cancelled" in result.output
+    assert not recipe_file.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_recipes_save_refuses_safety_cases_without_printing_name_or_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+    monkeypatch.setattr(
+        cli, "load_config", lambda *a, **kw: pytest.fail("recipes must not load config")
+    )
+    monkeypatch.setattr(
+        cli, "propose_command", lambda *a, **kw: pytest.fail("recipes must not call model")
+    )
+    monkeypatch.setattr(
+        cli, "run_command", lambda *a, **kw: pytest.fail("recipes must not execute commands")
+    )
+    secret = "sk-cli-secret-value-123456"
+    cases = [
+        ("wipe", "rm -rf /", 2),
+        ("creds", "cat ~/.aws/credentials", 1),
+        ("leak", f"echo OPENAI_API_KEY={secret}", 1),
+        (secret, "git status -s", 1),
+        ("status", "tool --password SYNTHETIC_FLAG_VALUE_789", 1),
+    ]
+
+    for index, (name, command, expected_code) in enumerate(cases):
+        target = tmp_path / f"case{index}.toml"
+        result = runner.invoke(
+            cli.app,
+            ["recipes", "save", name, command, "--file", str(target)],
+            input="y\n",
+        )
+
+        assert result.exit_code == expected_code
+        assert name not in result.output
+        assert command not in result.output
+        assert secret not in result.output
+        assert "SYNTHETIC_FLAG_VALUE_789" not in result.output
+        assert not target.exists()
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_recipes_save_refuses_known_secret_from_sensitive_env_var(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    secret = "cli-known-env-secret-556677"
+    monkeypatch.setenv("SHELL_SENSEI_TEST_API_KEY", secret)
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+    target = tmp_path / "recipes.toml"
+
+    result = runner.invoke(
+        cli.app,
+        ["recipes", "save", "leak", f"echo {secret}", "--file", str(target)],
+        input="y\n",
+    )
+
+    assert result.exit_code == 1
+    assert secret not in result.output
+    assert not target.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_recipes_save_escapes_invisible_command_in_preview(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    recipe_file = tmp_path / "recipes.toml"
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+    command = "echo hi\t\x01"
+
+    result = runner.invoke(
+        cli.app,
+        ["recipes", "save", "status", command, "--file", str(recipe_file)],
+        input="n\n",
+    )
+
+    assert result.exit_code == 3
+    assert "echo hi\\t\\x01" in result.output
+    assert "\x01" not in result.output
+    assert command not in result.output
+    assert not recipe_file.exists()
+
+
+def test_recipes_save_rejects_duplicate_without_changing_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "recipes.toml"
+    original = "# keep\n[recipes]\nold = 'ls'\n"
+    target.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+
+    result = runner.invoke(
+        cli.app,
+        ["recipes", "save", "old", "git status -s", "--file", str(target)],
+        input="y\n",
+    )
+
+    assert result.exit_code == 1
+    assert "Duplicate recipe name" in result.output
+    assert "git status -s" not in result.output
+    assert target.read_text(encoding="utf-8") == original
+    assert list(tmp_path.iterdir()) == [target]
 
 
 def test_interactive_clarification_with_followup_prose_retains_untrusted_question(

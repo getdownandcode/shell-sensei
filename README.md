@@ -41,6 +41,18 @@ Model selection checks `--model`, then the saved model, then the supported API-k
 
 Run `sensei config --show` to see the active model and `sensei --help` for flags. The [CLI contract](docs/development.md#cli-contract) documents exit codes and interactive behavior.
 
+## Saved recipes
+
+Preview, list, or deliberately save literal named commands in a local TOML file without executing them or calling a model:
+
+```bash
+sensei recipes save git-status "git status -s" --file ./recipes.toml
+sensei recipes list --file ./recipes.toml
+sensei recipes preview git-status --file ./recipes.toml
+```
+
+`sensei recipes save` previews the exact name, command, and target, then requires explicit confirmation. It rejects duplicate names and refuses blocked, sensitive, or credential-bearing commands while preserving existing recipes and comments.
+
 ## Develop from source
 
 ```bash

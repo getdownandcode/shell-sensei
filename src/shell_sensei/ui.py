@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 from rich.console import Console
 from rich.text import Text
@@ -126,21 +127,74 @@ def print_error(message: str, console: Console | None = None) -> None:
     _print_field(console, "error", message, "bold red")
 
 
+def format_recipe_value(value: str) -> str:
+    """Escape nonprintable or edge-whitespace text for review while keeping normal text exact."""
+    if not value:
+        return value
+    start = 0
+    while start < len(value) and value[start].isspace():
+        start += 1
+    end = len(value)
+    while end > start and value[end - 1].isspace():
+        end -= 1
+    needs_escape = start > 0 or end < len(value) or any(not ch.isprintable() for ch in value)
+    if not needs_escape:
+        return value
+
+    simple = {
+        "\\": "\\\\",
+        "\n": "\\n",
+        "\r": "\\r",
+        "\t": "\\t",
+        "\b": "\\b",
+        "\f": "\\f",
+        "\v": "\\v",
+    }
+    parts: list[str] = []
+    for index, ch in enumerate(value):
+        code = ord(ch)
+        if ch in simple:
+            parts.append(simple[ch])
+        elif index < start or index >= end or not ch.isprintable():
+            if code <= 0xFF:
+                parts.append(f"\\x{code:02x}")
+            elif code <= 0xFFFF:
+                parts.append(f"\\u{code:04x}")
+            else:
+                parts.append(f"\\U{code:08x}")
+        else:
+            parts.append(ch)
+    return "".join(parts)
+
+
 def print_recipe_preview(
     name: str,
     command: str,
     verdict: Verdict,
     console: Console | None = None,
+    *,
+    target: Path | str | None = None,
 ) -> None:
-    """Display a literal recipe command along with its safety verdict and reasons."""
-    target = console or _default_console
+    """Display literal recipe values, optional save target, verdict, and reasons safely."""
+    output = console or _default_console
     safety_style = _SAFETY_STYLES.get(verdict.level, "bold white")
     reasons = "; ".join(verdict.reasons) if verdict.reasons else "none"
 
-    _print_field(target, "recipe", name, "bold cyan")
-    _print_field(target, "command", command, "bold cyan")
-    _print_field(target, "safety", verdict.level, "bold cyan", value_style=safety_style)
-    _print_field(target, "reason", reasons, "bold cyan", value_style="dim")
+    if target is not None:
+        _print_field(output, "target", format_recipe_value(str(target)), "bold cyan")
+    _print_field(output, "recipe", format_recipe_value(name), "bold cyan")
+    _print_field(output, "command", format_recipe_value(command), "bold cyan")
+    _print_field(output, "safety", verdict.level, "bold cyan", value_style=safety_style)
+    _print_field(output, "reason", format_recipe_value(reasons), "bold cyan", value_style="dim")
+
+
+def confirm_recipe_save(target: Path) -> bool:
+    """Require explicit confirmation for every recipe save, returning False on EOF/interrupt."""
+    try:
+        answer = input(f"  Save recipe to {format_recipe_value(str(target))}? [y/N]: ")
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in ("y", "yes")
 
 
 def confirm_execution(command: str) -> bool:

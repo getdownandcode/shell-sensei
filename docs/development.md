@@ -54,7 +54,7 @@ Resolution order (`config.resolve_model`): `--model` flag → saved `config.toml
 
 ## Recipes
 
-Inspect an explicitly chosen local TOML file without executing commands or calling a model:
+Inspect or deliberately save an explicitly chosen local TOML file without executing commands or calling a model:
 
 ```toml
 [recipes]
@@ -64,11 +64,14 @@ git-status = "git status -s"
 ```bash
 uv run sensei recipes list --file ./recipes.toml
 uv run sensei recipes preview git-status --file ./recipes.toml
+uv run sensei recipes save git-status "git status -s" --file ./recipes.toml
 ```
 
 - Only the `[recipes]` table is accepted, mapping literal trimmed printable names to non-empty single-line command strings (no variable/tilde expansion, imports, file writes, execution, or auto-approval).
 - `list` prints recipe names only (`0` on success, `1` on missing/malformed/invalid files).
 - `preview` classifies the literal command with `safety.classify` using detected shell context and prints the recipe name, command, verdict, and reasons (`0` for `safe`/`caution`, `1` on missing/malformed/invalid files or unknown names, `2` for `blocked`).
+- `save` validates the name and single-line command, classifies it with `safety.classify` using detected shell context, and refuses blocked or sensitive commands and detectable credentials in either name or command before printing those values. It then previews the exact accepted name, command, and target and asks for explicit confirmation on every save (denial, EOF, or Ctrl-C cancels; `--yes` cannot override it). It rejects duplicate names, saves only name and command, preserves existing recipes and comments, handles new or existing `[recipes]` files, and rejects unsupported schema spellings without changing the file. Writes use a per-target lock and same-directory temp file plus atomic replace. Exit codes: `0` saved, `1` invalid/refused/credential/duplicate/write error, `2` blocked command, `3` cancelled.
+- `save` refuses an existing or dangling symlink as the final target path before reading, preserving the link and referent; `list` and `preview` still read through a symlinked recipe file. Saves lock with a sibling `.<filename>.lock` file. If a forced stop leaves that lock file behind and no save is running, delete the leftover lock to recover.
 
 ## Safety gate changes
 

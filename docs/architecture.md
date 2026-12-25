@@ -37,7 +37,7 @@ flowchart TD
 | `executor.py` | Subprocess execution with streaming, timeout, bounded head/tail capture, and process-tree termination on timeout/Ctrl-C |
 | `llm.py` | Lazy `litellm` integration, JSON validation with one retry, redaction and size limits for summaries, friendly one-line errors |
 | `doctor.py` | Diagnostics: config, resolved provider/model and its source, API-key env presence (by name only), live model ping, environment/tools |
-| `recipes.py` | Read-only local TOML `[recipes]` loader, validator, and safety-gate preview (no expansion, imports, writing, model calls, or execution) |
+| `recipes.py` | Local TOML `[recipes]` loader, validator, safety-gate preview, and explicit lock/atomic-replace save (no expansion, imports, model calls, or execution) |
 | `ui.py` | Rich panels, prompts, and the `SHELL-SENSEI` ANSI startup banner |
 | `cli.py` | Typer entry point, flags, exit codes, `doctor`/`config`/`recipes` subcommands, one-shot and REPL workflows (REPL: `--yes` never carried across requests; one pending clarification kept in memory until answered, replaced, cancelled, or exited), forced-raw handling for sensitive commands |
 

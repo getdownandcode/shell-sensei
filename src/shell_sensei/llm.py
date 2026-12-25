@@ -72,6 +72,11 @@ _SENSITIVE_ASSIGNMENT_RE = re.compile(
 )
 _LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{48,}")
 _HEX_RE = re.compile(r"[0-9a-fA-F]{48,64}")
+_CREDENTIAL_LONG_OPTION_RE = re.compile(
+    r"(?i)(?<!\S)--(?:[a-z0-9]+[-_])*"
+    r"(?:api[-_]?key|token|secret|password|passwd|credential|authorization)"
+    r"(?:[-_][a-z0-9]+)*[ \t]+(?=\S)"
+)
 
 
 def _redact_long_token(match: re.Match[str]) -> str:
@@ -135,6 +140,15 @@ def _scrub_env_secrets(text: str) -> str:
         ):
             scrubbed = scrubbed.replace(value, "[REDACTED]")
     return scrubbed
+
+
+def contains_secret(text: str) -> bool:
+    """Return True when text matches a credential shape or contains a sensitive env value."""
+    return (
+        redact_secrets(text) != text
+        or _scrub_env_secrets(text) != text
+        or _CREDENTIAL_LONG_OPTION_RE.search(text) is not None
+    )
 
 
 def _classify_error(exc: Exception, model: str) -> tuple[LLMErrorKind, str]:

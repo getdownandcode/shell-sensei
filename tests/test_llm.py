@@ -17,6 +17,7 @@ from shell_sensei.llm import (
     _call_model,
     _friendly_error_message,
     _parse_suggestion,
+    contains_secret,
     ping_model,
     propose_command,
     redact_secrets,
@@ -526,6 +527,24 @@ def test_redact_secrets_preserves_normal_output() -> None:
         "answer: the launch code is in the README\n"
     )
     assert redact_secrets(normal) == normal
+    assert not contains_secret(normal)
+
+
+def test_contains_secret_detects_patterns_and_sensitive_env_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert contains_secret("echo password=hunter2hunter2")
+    assert contains_secret("sk-live-looking-secret-123")
+    assert contains_secret("tool --password SYNTHETIC_PLACEHOLDER")
+    assert contains_secret("tool --api-key SYNTHETIC_PLACEHOLDER")
+    assert not contains_secret("tool --tokenizer SYNTHETIC_PLACEHOLDER")
+    assert redact_secrets("tool --password SYNTHETIC_PLACEHOLDER") == (
+        "tool --password SYNTHETIC_PLACEHOLDER"
+    )
+    secret = "plain-env-secret-value-2468"
+    monkeypatch.setenv("SHELL_SENSEI_TEST_API_KEY", secret)
+    assert contains_secret(f"echo {secret}")
+    assert not contains_secret("git status -s")
 
 
 def test_summarize_output_redacts_and_truncates_before_model_call(
