@@ -13,7 +13,7 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import platformdirs
 from pydantic import ValidationError
@@ -78,6 +78,22 @@ class ConfigError(ValueError):
     """Raised when configuration cannot be read, parsed, written, or validated."""
 
 
+class TOMLDecodeFailure(ValueError):
+    """Raised when a TOML file has invalid syntax or text encoding."""
+
+
+def read_toml_file(path: Path) -> dict[str, Any]:
+    """Read and parse a TOML file using the repo's stdlib tomllib or tomli backend."""
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise TOMLDecodeFailure(f"Invalid TOML syntax in '{path}'.") from exc
+    if not isinstance(data, dict):
+        raise TOMLDecodeFailure(f"Invalid TOML syntax in '{path}'.")
+    return data
+
+
 def config_path() -> Path:
     """Return the OS-appropriate path to shell-sensei's config.toml."""
     return Path(platformdirs.user_config_dir("shell-sensei", appauthor=False)) / "config.toml"
@@ -89,12 +105,11 @@ def load_config(path: Path | None = None) -> AppConfig:
     try:
         if not target.exists():
             return AppConfig()
-        with target.open("rb") as fh:
-            data = tomllib.load(fh)
+        data = read_toml_file(target)
     except OSError as exc:
         reason = exc.strerror or type(exc).__name__
         raise ConfigError(f"Could not read config file '{target}': {reason}.") from exc
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+    except TOMLDecodeFailure as exc:
         raise ConfigError(
             f"Invalid TOML syntax in config file '{target}'. Fix or delete it and re-run."
         ) from exc

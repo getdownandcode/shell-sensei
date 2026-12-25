@@ -32,7 +32,7 @@ Resolution order (`config.resolve_model`): `--model` flag → saved `config.toml
 ## CLI contract
 
 - Entry points: `shell-sensei` and `sensei`
-- Subcommands: `doctor`, `config`
+- Subcommands: `doctor`, `config`, `recipes`
 - Flags: `--dry-run` / `-n`, `--yes` / `-y`, `--raw`, `--explain`, `--model` / `-m`, `--interactive` / `-i`, `--version` / `-V`
 - `--yes` approves `caution` commands for the current request only. In interactive mode every line re-asks; `--dry-run`, `--raw`, `--explain`, and `--model` are the session flags shared across lines. `blocked` refuses under every flag, every time.
 - Bare `sensei` (no arguments or flags) starts interactive mode when both stdin and stdout are terminals; when input or output is redirected, it prints help and exits `0`. Flags without a prompt (for example `--dry-run`) still exit `1`.
@@ -51,6 +51,24 @@ Resolution order (`config.resolve_model`): `--model` flag → saved `config.toml
 - API keys are read strictly from environment variables and never stored in config or logs. Generic LLM error details are scrubbed of env-secret values.
 - The executor streams live output and keeps bounded head/tail buffers. The summarizer uses complete captures only, applies `llm.redact_secrets` first, then applies the provider byte limit. Sensitive-path commands, truncated captures, timeouts, and interruptions stay local. See [what is sent to the model](architecture.md#what-is-sent-to-the-model).
 - No telemetry is collected anywhere.
+
+## Recipes
+
+Inspect an explicitly chosen local TOML file without executing commands or calling a model:
+
+```toml
+[recipes]
+git-status = "git status -s"
+```
+
+```bash
+uv run sensei recipes list --file ./recipes.toml
+uv run sensei recipes preview git-status --file ./recipes.toml
+```
+
+- Only the `[recipes]` table is accepted, mapping literal trimmed printable names to non-empty single-line command strings (no variable/tilde expansion, imports, file writes, execution, or auto-approval).
+- `list` prints recipe names only (`0` on success, `1` on missing/malformed/invalid files).
+- `preview` classifies the literal command with `safety.classify` using detected shell context and prints the recipe name, command, verdict, and reasons (`0` for `safe`/`caution`, `1` on missing/malformed/invalid files or unknown names, `2` for `blocked`).
 
 ## Safety gate changes
 

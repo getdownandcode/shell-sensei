@@ -126,6 +126,23 @@ def print_error(message: str, console: Console | None = None) -> None:
     _print_field(console, "error", message, "bold red")
 
 
+def print_recipe_preview(
+    name: str,
+    command: str,
+    verdict: Verdict,
+    console: Console | None = None,
+) -> None:
+    """Display a literal recipe command along with its safety verdict and reasons."""
+    target = console or _default_console
+    safety_style = _SAFETY_STYLES.get(verdict.level, "bold white")
+    reasons = "; ".join(verdict.reasons) if verdict.reasons else "none"
+
+    _print_field(target, "recipe", name, "bold cyan")
+    _print_field(target, "command", command, "bold cyan")
+    _print_field(target, "safety", verdict.level, "bold cyan", value_style=safety_style)
+    _print_field(target, "reason", reasons, "bold cyan", value_style="dim")
+
+
 def confirm_execution(command: str) -> bool:
     """Prompt the user for explicit confirmation before running a CAUTION command."""
     try:

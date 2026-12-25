@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import Any
+from pathlib import Path
+from typing import Annotated, Any
 
 import typer
 from pydantic import ValidationError
@@ -36,6 +37,7 @@ from shell_sensei.models import (
     Verdict,
     classify_no_command,
 )
+from shell_sensei.recipes import RecipeError, load_recipes, preview_recipe
 from shell_sensei.safety import classify
 from shell_sensei.ui import (
     confirm_execution,
@@ -44,6 +46,7 @@ from shell_sensei.ui import (
     print_clarification,
     print_command_plan,
     print_error,
+    print_recipe_preview,
 )
 
 _PROMPT_WORDS = "shell_sensei.prompt_words"
@@ -78,6 +81,12 @@ app = typer.Typer(
     subcommand_metavar="[PROMPT]... | COMMAND [ARGS]...",
     add_completion=False,
 )
+recipes_app = typer.Typer(
+    name="recipes",
+    help="List and preview local TOML recipes without executing them.",
+    no_args_is_help=True,
+)
+app.add_typer(recipes_app, name="recipes")
 
 
 def _is_interactive_terminal() -> bool:
@@ -547,6 +556,57 @@ def config(
     )
     _save_validated_model(value)
     raise typer.Exit(code=0)
+
+
+@recipes_app.command("list")
+def recipes_list(
+    file: Annotated[
+        Path,
+        typer.Option("--file", help="Path to a local TOML recipe file."),
+    ],
+) -> None:
+    """List literal recipe names from an explicit local TOML file."""
+    try:
+        recipes = load_recipes(file)
+    except RecipeError as exc:
+        print_error(str(exc))
+        raise typer.Exit(code=1) from exc
+
+    if not recipes:
+        typer.echo(f"No recipes found in '{file}'.", err=True)
+        raise typer.Exit(code=0)
+
+    for name in sorted(recipes):
+        typer.echo(name)
+
+
+@recipes_app.command("preview")
+def recipes_preview(
+    name: Annotated[
+        str,
+        typer.Argument(help="Literal recipe name from the [recipes] table."),
+    ],
+    file: Annotated[
+        Path,
+        typer.Option("--file", help="Path to a local TOML recipe file."),
+    ],
+) -> None:
+    """Preview one literal recipe command with its safety verdict and reasons."""
+    try:
+        preview = preview_recipe(name, file, detect_context())
+    except RecipeError as exc:
+        print_error(str(exc))
+        raise typer.Exit(code=1) from exc
+
+    print_recipe_preview(preview.name, preview.command, preview.verdict)
+    if preview.verdict.level == "blocked":
+        reasons = (
+            "; ".join(preview.verdict.reasons)
+            if preview.verdict.reasons
+            else "blocked by safety gate"
+        )
+        print_error(f"Refusing blocked recipe command ({reasons}).")
+        raise typer.Exit(code=2)
 
 
 def main() -> None:

@@ -1959,6 +1959,167 @@ def test_oneshot_clarification_keeps_existing_output_without_cancel_hint(
     assert "cancel" not in result.output.lower()
 
 
+def test_recipes_list_shows_names_only_without_model_or_execution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    recipe_file = tmp_path / "recipes.toml"
+    recipe_file.write_text(
+        '[recipes]\nzeta = "rm -rf /"\nalpha = "git status -s"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cli, "load_config", lambda *a, **kw: pytest.fail("recipes must not load config")
+    )
+    monkeypatch.setattr(
+        cli, "propose_command", lambda *a, **kw: pytest.fail("recipes must not call model")
+    )
+    monkeypatch.setattr(
+        cli, "run_command", lambda *a, **kw: pytest.fail("recipes must not execute commands")
+    )
+    monkeypatch.setattr(
+        cli, "print_banner", lambda *a, **kw: pytest.fail("recipes must not print banner")
+    )
+
+    result = runner.invoke(cli.app, ["recipes", "list", "--file", str(recipe_file)])
+    assert result.exit_code == 0
+    assert result.stdout.splitlines() == ["alpha", "zeta"]
+    assert "git status" not in result.output
+    assert "rm -rf" not in result.output
+    assert "blocked" not in result.output.lower()
+    assert "safe" not in result.output.lower()
+
+
+def test_recipes_list_empty_table_exits_zero(tmp_path: Path) -> None:
+    recipe_file = tmp_path / "empty.toml"
+    recipe_file.write_text("[recipes]\n", encoding="utf-8")
+
+    result = runner.invoke(cli.app, ["recipes", "list", "--file", str(recipe_file)])
+    assert result.exit_code == 0
+    assert result.stdout == ""
+    assert "No recipes found" in result.output
+
+
+def test_recipes_preview_displays_literal_command_verdict_and_reasons(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    recipe_file = tmp_path / "recipes.toml"
+    recipe_file.write_text(
+        "[recipes]\n"
+        "env-msg = 'echo $HOME [bold]literal[/bold]'\n"
+        'remove-log = "rm old.log"\n'
+        'wipe = "rm -rf /"\n'
+        'win-list = "Get-ChildItem"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell="zsh"))
+    monkeypatch.setattr(
+        cli, "load_config", lambda *a, **kw: pytest.fail("recipes must not load config")
+    )
+    monkeypatch.setattr(
+        cli, "propose_command", lambda *a, **kw: pytest.fail("recipes must not call model")
+    )
+    monkeypatch.setattr(
+        cli, "summarize_output", lambda *a, **kw: pytest.fail("recipes must not summarize")
+    )
+    monkeypatch.setattr(
+        cli, "confirm_execution", lambda *a, **kw: pytest.fail("recipes must not prompt")
+    )
+    monkeypatch.setattr(
+        cli, "run_command", lambda *a, **kw: pytest.fail("recipes must not execute commands")
+    )
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: pytest.fail("recipes must not spawn subprocess")
+    )
+    monkeypatch.setattr(
+        subprocess, "Popen", lambda *a, **kw: pytest.fail("recipes must not spawn subprocess")
+    )
+
+    safe_res = runner.invoke(cli.app, ["recipes", "preview", "env-msg", "--file", str(recipe_file)])
+    assert safe_res.exit_code == 0
+    assert "env-msg" in safe_res.output
+    assert "echo $HOME [bold]literal[/bold]" in safe_res.output
+    assert "safe" in safe_res.output.lower()
+    assert "reason" in safe_res.output.lower()
+
+    caution_res = runner.invoke(
+        cli.app, ["recipes", "preview", "remove-log", "--file", str(recipe_file)]
+    )
+    assert caution_res.exit_code == 0
+    assert "remove-log" in caution_res.output
+    assert "rm old.log" in caution_res.output
+    assert "caution" in caution_res.output.lower()
+    assert "reason" in caution_res.output.lower()
+
+    blocked_res = runner.invoke(cli.app, ["recipes", "preview", "wipe", "--file", str(recipe_file)])
+    assert blocked_res.exit_code == 2
+    assert "wipe" in blocked_res.output
+    assert "rm -rf /" in blocked_res.output
+    assert "blocked" in blocked_res.output.lower()
+    assert "reason" in blocked_res.output.lower()
+
+    from shell_sensei import recipes as recipes_module
+    from shell_sensei.safety import classify as real_classify
+
+    seen_contexts: list[Context] = []
+
+    def spy_classify(command: str, ctx: Context) -> object:
+        seen_contexts.append(ctx)
+        return real_classify(command, ctx)
+
+    monkeypatch.setattr(recipes_module, "classify", spy_classify)
+
+    ps_ctx = Context(os="Windows", shell="powershell", cwd="C:\\work", tools=[])
+    monkeypatch.setattr(cli, "detect_context", lambda: ps_ctx)
+    ps_win_res = runner.invoke(
+        cli.app, ["recipes", "preview", "win-list", "--file", str(recipe_file)]
+    )
+    assert ps_win_res.exit_code == 0
+    assert "safe" in ps_win_res.output.lower()
+    assert seen_contexts[-1] == ps_ctx
+
+    zsh_ctx = _sample_ctx(shell="zsh")
+    monkeypatch.setattr(cli, "detect_context", lambda: zsh_ctx)
+    zsh_win_res = runner.invoke(
+        cli.app, ["recipes", "preview", "win-list", "--file", str(recipe_file)]
+    )
+    assert zsh_win_res.exit_code == 0
+    assert seen_contexts[-1] == zsh_ctx
+
+
+def test_recipes_error_cases_exit_one_and_require_file(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.toml"
+    missing_list = runner.invoke(cli.app, ["recipes", "list", "--file", str(missing)])
+    assert missing_list.exit_code == 1
+    assert "not found" in missing_list.output.lower()
+
+    missing_preview = runner.invoke(
+        cli.app, ["recipes", "preview", "status", "--file", str(missing)]
+    )
+    assert missing_preview.exit_code == 1
+    assert "not found" in missing_preview.output.lower()
+
+    bad = tmp_path / "bad.toml"
+    bad.write_text("[recipes]\nstatus = 123\n", encoding="utf-8")
+    bad_list = runner.invoke(cli.app, ["recipes", "list", "--file", str(bad)])
+    assert bad_list.exit_code == 1
+    assert "must be a string" in bad_list.output.lower()
+
+    valid = tmp_path / "valid.toml"
+    valid.write_text('[recipes]\nstatus = "git status"\n', encoding="utf-8")
+    unknown = runner.invoke(cli.app, ["recipes", "preview", "nope", "--file", str(valid)])
+    assert unknown.exit_code == 1
+    assert "not found" in unknown.output.lower()
+
+    no_file_list = runner.invoke(cli.app, ["recipes", "list"])
+    assert no_file_list.exit_code != 0
+    no_file_preview = runner.invoke(cli.app, ["recipes", "preview", "status"])
+    assert no_file_preview.exit_code != 0
+
+    help_res = runner.invoke(cli.app, ["--help"])
+    assert help_res.exit_code == 0
+    assert "recipes" in help_res.stdout
+
+
 def test_interactive_clarification_with_followup_prose_retains_untrusted_question(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
