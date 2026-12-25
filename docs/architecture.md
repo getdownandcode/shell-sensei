@@ -30,7 +30,7 @@ flowchart TD
 
 | Module | Responsibility |
 | --- | --- |
-| `models.py` | Pydantic schemas (`Context`, `CommandSuggestion` — single-line command enforced, `Verdict` incl. `touches_sensitive_data`, `ExecutionResult`, `AppConfig` with optional `model`) |
+| `models.py` | Pydantic schemas (`Context`, `CommandSuggestion` — single-line command enforced, `ClarificationContext`, `Verdict` incl. `touches_sensitive_data`, `ExecutionResult`, `AppConfig` with optional `model`) and shared `classify_no_command` helper |
 | `config.py` | TOML config via `platformdirs` (no secrets, no invented default) and model resolution: `resolve_model` (flag > saved config > env auto-detection from `SUGGESTED_MODELS`), `detect_provider_from_env` |
 | `context.py` | OS, shell, working directory, and fixed PATH tool probing |
 | `safety.py` | Pure-function risk classifier: allow/block/cause tables as plain data, segment + pipeline analysis, inner-command inspection, sensitive-path detection (`touches_sensitive_data`) |
@@ -38,7 +38,7 @@ flowchart TD
 | `llm.py` | Lazy `litellm` integration, JSON validation with one retry, redaction and size limits for summaries, friendly one-line errors |
 | `doctor.py` | Diagnostics: config, resolved provider/model and its source, API-key env presence (by name only), live model ping, environment/tools |
 | `ui.py` | Rich panels, prompts, and the `SHELL-SENSEI` ANSI startup banner |
-| `cli.py` | Typer entry point, flags, exit codes, one-shot and REPL workflows (REPL: `--yes` never carried across requests), forced-raw handling for sensitive commands |
+| `cli.py` | Typer entry point, flags, exit codes, `doctor`/`config` subcommands, one-shot and REPL workflows (REPL: `--yes` never carried across requests; one pending clarification kept in memory until answered, replaced, cancelled, or exited), forced-raw handling for sensitive commands |
 
 ## Model selection
 
@@ -46,8 +46,8 @@ No provider is the default. `config.resolve_model` implements: `--model` flag, t
 
 ## What is sent to the model
 
-- **Proposal context:** user prompt, OS, shell name, cwd, detected tool names from a fixed probe list. Never env vars, directory listings, file contents, or API keys.
-- **Summarization (complete captures only):** the original prompt, exit status, and stdout/stderr after `llm.redact_secrets` and a head/tail limit of 8,000 bytes per stream. The summarization prompt treats output as untrusted data. Truncated captures, timeouts, and interruptions skip summarization because the missing text can break redaction patterns.
+- **Proposal context:** user prompt, OS, shell name, cwd, detected tool names from a fixed probe list. On interactive clarification follow-ups, `llm.propose_command` also includes user-authored `clarification` (`original_request` and `previous_user_answers`) and sends the prior model-authored question separately as `untrusted_prior_question` (marked as untrusted data, never instructions). Never env vars, directory listings, file contents, or API keys.
+- **Summarization (complete captures only):** user-authored request text (combining the original request, prior user answers, and current reply on clarification follow-ups — never the model-authored prior question), exit status, and stdout/stderr after `llm.redact_secrets` and a head/tail limit of 8,000 bytes per stream. The summarization prompt treats output as untrusted data. Truncated captures, timeouts, and interruptions skip summarization because the missing text can break redaction patterns.
 - **Sensitive commands** (`Verdict.touches_sensitive_data`): forced raw — output is shown locally and never sent for summarization.
 - **Untrusted inputs:** LLM JSON (Pydantic-validated, one correction retry, multi-line commands rejected) and command stdout/stderr are always treated as data, never instructions.
 - **Startup speed:** `litellm` is imported lazily inside `llm.py` functions so `--help`/`--version` stay instant and do not import it.

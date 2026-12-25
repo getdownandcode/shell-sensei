@@ -67,6 +67,14 @@ class CommandSuggestion(BaseModel):
         return value
 
 
+class ClarificationContext(BaseModel):
+    """In-memory state for one pending interactive clarification question."""
+
+    original_request: str
+    answers: list[str] = Field(default_factory=list)
+    question: str
+
+
 def classify_no_command(suggestion: CommandSuggestion) -> NoCommandKind:
     """Classify a no-command response consistently for both CLI and benchmark.
 

@@ -37,6 +37,7 @@ Resolution order (`config.resolve_model`): `--model` flag → saved `config.toml
 - `--yes` approves `caution` commands for the current request only. In interactive mode every line re-asks; `--dry-run`, `--raw`, `--explain`, and `--model` are the session flags shared across lines. `blocked` refuses under every flag, every time.
 - Bare `sensei` (no arguments or flags) starts interactive mode when both stdin and stdout are terminals; when input or output is redirected, it prints help and exits `0`. Flags without a prompt (for example `--dry-run`) still exit `1`.
 - Interactive mode (bare `sensei` on a terminal, or `--interactive` / `-i`) runs a `sensei> ` loop and exits cleanly on `exit`, `quit`, EOF, or Ctrl-C. Per-request errors/blocked commands don't end the session.
+- In interactive mode only, a clarifying question keeps its original user request, prior user answers, and only the current pending question in memory (never command output or unrelated turns). The model-authored prior question is sent separately as untrusted context; command summaries use only user-authored request text. Submitting a reply consumes it; a new clarifying question keeps the task and answers with only the new question; typing `cancel` or exiting clears it.
 - Exit codes:
   - `0` success
   - `1` error (no model resolved, config/LLM/input failure, `doctor` error)

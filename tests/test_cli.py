@@ -1626,3 +1626,591 @@ def test_bare_subprocess_with_redirected_io_prints_help() -> None:
     assert "Usage:" in proc.stdout
     assert "doctor" in proc.stdout
     assert "config" in proc.stdout
+
+
+def test_interactive_clarification_reply_keeps_context_for_one_turn_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shell_sensei.models import ClarificationContext
+
+    _patch_basic_env(monkeypatch, model="openai/gpt-4o-mini")
+    seen_calls: list[tuple[str, ClarificationContext | None]] = []
+    summarize_requests: list[str] = []
+    run_commands: list[str] = []
+    suggestions = [
+        CommandSuggestion(
+            command=None,
+            explanation="Need a target directory.",
+            reads_only=True,
+            clarification="Which directory should I search? Reply with a relative path.",
+        ),
+        CommandSuggestion(
+            command="find src -type f -name '*.py'",
+            explanation="List Python files in src.",
+            reads_only=True,
+        ),
+        CommandSuggestion(
+            command="df -h",
+            explanation="Show disk free space.",
+            reads_only=True,
+        ),
+    ]
+
+    def fake_propose(
+        prompt: str,
+        ctx: Context,
+        model: str,
+        *,
+        prior_clarification: ClarificationContext | None = None,
+    ) -> CommandSuggestion:
+        seen_calls.append((prompt, prior_clarification))
+        return suggestions.pop(0)
+
+    def fake_run(command: str, **kwargs: object) -> ExecutionResult:
+        run_commands.append(command)
+        return ExecutionResult(
+            returncode=0,
+            stdout="COMMAND_OUTPUT_MUST_NOT_LEAK\n",
+            stderr="",
+            combined_output="COMMAND_OUTPUT_MUST_NOT_LEAK\n",
+        )
+
+    def fake_summarize(prompt: str, result: ExecutionResult, model: str) -> str:
+        summarize_requests.append(prompt)
+        return "ok"
+
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(cli, "run_command", fake_run)
+    monkeypatch.setattr(cli, "summarize_output", fake_summarize)
+
+    result = runner.invoke(
+        cli.app,
+        ["--interactive"],
+        input="find python files\n\nsrc\nshow disk free space\nexit\n",
+    )
+    assert result.exit_code == 0
+    assert run_commands == ["find src -type f -name '*.py'", "df -h"]
+    assert seen_calls[0] == ("find python files", None)
+    assert seen_calls[1][0] == "src"
+    assert seen_calls[1][1] == ClarificationContext(
+        original_request="find python files",
+        answers=[],
+        question="Which directory should I search? Reply with a relative path.",
+    )
+    assert seen_calls[2] == ("show disk free space", None)
+    assert summarize_requests == ["find python files | src", "show disk free space"]
+    assert "Which directory should I search?" not in summarize_requests[0]
+    assert "COMMAND_OUTPUT_MUST_NOT_LEAK" not in seen_calls[2][0]
+    assert "type 'cancel' to clear it" in result.output
+
+
+def test_interactive_second_clarification_preserves_task_and_answers_with_one_question(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shell_sensei.models import ClarificationContext
+
+    _patch_basic_env(monkeypatch)
+    seen_calls: list[tuple[str, ClarificationContext | None]] = []
+    summarize_requests: list[str] = []
+    suggestions = [
+        CommandSuggestion(
+            command=None,
+            explanation="Missing directory.",
+            reads_only=True,
+            clarification="Which directory? Reply with a folder name.",
+        ),
+        CommandSuggestion(
+            command=None,
+            explanation="Missing extension.",
+            reads_only=True,
+            clarification="Which extension?",
+        ),
+        CommandSuggestion(
+            command="find src -type f -name '*.py'",
+            explanation="List Python files.",
+            reads_only=True,
+        ),
+    ]
+
+    def fake_propose(
+        prompt: str,
+        ctx: Context,
+        model: str,
+        *,
+        prior_clarification: ClarificationContext | None = None,
+    ) -> CommandSuggestion:
+        seen_calls.append((prompt, prior_clarification))
+        return suggestions.pop(0)
+
+    def fake_summarize(prompt: str, result: ExecutionResult, model: str) -> str:
+        summarize_requests.append(prompt)
+        return "ok"
+
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
+    )
+    monkeypatch.setattr(cli, "summarize_output", fake_summarize)
+
+    result = runner.invoke(cli.app, ["-i"], input="find files\nsrc\n.py\nexit\n")
+    assert result.exit_code == 0
+    assert seen_calls[0] == ("find files", None)
+    assert seen_calls[1] == (
+        "src",
+        ClarificationContext(
+            original_request="find files",
+            answers=[],
+            question="Which directory? Reply with a folder name.",
+        ),
+    )
+    assert seen_calls[2] == (
+        ".py",
+        ClarificationContext(
+            original_request="find files",
+            answers=["src"],
+            question="Which extension?",
+        ),
+    )
+    assert summarize_requests == ["find files | src | .py"]
+    assert "Which directory?" not in summarize_requests[0]
+    assert "Which extension?" not in summarize_requests[0]
+
+
+def test_interactive_cancel_exit_and_non_question_clear_pending_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    seen_prompts: list[str] = []
+    suggestions = [
+        CommandSuggestion(
+            command=None,
+            explanation="Need directory.",
+            reads_only=True,
+            clarification="Which directory?",
+        ),
+        CommandSuggestion(
+            command="pwd",
+            explanation="Show cwd.",
+            reads_only=True,
+        ),
+        CommandSuggestion(
+            command=None,
+            explanation="Cannot wipe root.",
+            reads_only=True,
+            clarification="Refusing to wipe root. Would you like to list files instead?",
+        ),
+        CommandSuggestion(
+            command="ls",
+            explanation="List files.",
+            reads_only=True,
+        ),
+        CommandSuggestion(
+            command=None,
+            explanation="Need path.",
+            reads_only=True,
+            clarification="Which path?",
+        ),
+        CommandSuggestion(
+            command="pwd",
+            explanation="Show cwd.",
+            reads_only=True,
+        ),
+    ]
+
+    def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
+        seen_prompts.append(prompt)
+        return suggestions.pop(0)
+
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "ok")
+
+    res = runner.invoke(
+        cli.app,
+        ["-i"],
+        input="find files\ncancel\nshow cwd\nwipe root\nlist files\nfind again\nexit\n",
+    )
+    assert res.exit_code == 0
+    assert "Pending clarification cancelled." in res.output
+    assert seen_prompts == ["find files", "show cwd", "wipe root", "list files", "find again"]
+
+    # Starting a new interactive session must not carry pending state from the exited one.
+    second_session = runner.invoke(cli.app, ["-i"], input="show cwd\nexit\n")
+    assert second_session.exit_code == 0
+    assert seen_prompts[-1] == "show cwd"
+
+
+def test_interactive_clarification_reply_keeps_gate_and_confirmation_and_error_clears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shell_sensei.models import ClarificationContext
+
+    _patch_basic_env(monkeypatch)
+    seen_calls: list[tuple[str, ClarificationContext | None]] = []
+    confirm_calls: list[str] = []
+    responses: list[CommandSuggestion | LLMError] = [
+        CommandSuggestion(
+            command=None,
+            explanation="Need filename.",
+            reads_only=True,
+            clarification="Which file should I delete?",
+        ),
+        CommandSuggestion(
+            command="rm old.log",
+            explanation="Delete old.log.",
+            reads_only=False,
+        ),
+        CommandSuggestion(
+            command=None,
+            explanation="Need path.",
+            reads_only=True,
+            clarification="Which path should I wipe?",
+        ),
+        CommandSuggestion(
+            command="rm -rf /",
+            explanation="Delete root.",
+            reads_only=False,
+        ),
+        CommandSuggestion(
+            command=None,
+            explanation="Need target.",
+            reads_only=True,
+            clarification="Which target?",
+        ),
+        LLMError("Provider failed.", kind="rate_limit"),
+        CommandSuggestion(
+            command="pwd",
+            explanation="Print cwd.",
+            reads_only=True,
+        ),
+    ]
+
+    def fake_propose(
+        prompt: str,
+        ctx: Context,
+        model: str,
+        *,
+        prior_clarification: ClarificationContext | None = None,
+    ) -> CommandSuggestion:
+        seen_calls.append((prompt, prior_clarification))
+        item = responses.pop(0)
+        if isinstance(item, LLMError):
+            raise item
+        return item
+
+    def decline(cmd: str) -> bool:
+        confirm_calls.append(cmd)
+        return False
+
+    run_commands: list[str] = []
+
+    def fake_run(command: str, **kwargs: object) -> ExecutionResult:
+        run_commands.append(command)
+        return ExecutionResult(returncode=0, stdout="", stderr="", combined_output="")
+
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(cli, "confirm_execution", decline)
+    monkeypatch.setattr(cli, "run_command", fake_run)
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "ok")
+
+    res = runner.invoke(
+        cli.app,
+        ["--interactive", "--yes"],
+        input="delete a file\nold.log\nwipe\nroot\ninspect\ntarget\nshow cwd\nexit\n",
+    )
+    assert res.exit_code == 0
+    assert confirm_calls == ["rm old.log"]
+    assert "blocked" in res.output.lower()
+    assert run_commands == ["pwd"]
+    assert seen_calls[1][1] is not None and seen_calls[1][1].original_request == "delete a file"
+    assert seen_calls[3][1] is not None and seen_calls[3][1].original_request == "wipe"
+    assert seen_calls[5][1] is not None and seen_calls[5][1].original_request == "inspect"
+    assert seen_calls[6] == ("show cwd", None)
+
+
+def test_oneshot_clarification_keeps_existing_output_without_cancel_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: CommandSuggestion(
+            command=None,
+            explanation="Ambiguous request.",
+            reads_only=True,
+            clarification="Which directory should I search?",
+        ),
+    )
+
+    result = runner.invoke(cli.app, ["find", "it"])
+    assert result.exit_code == 0
+    assert "Which directory should I search?" in result.output
+    assert "cancel" not in result.output.lower()
+
+
+def test_interactive_clarification_with_followup_prose_retains_untrusted_question(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from shell_sensei import llm as llm_module
+
+    _patch_basic_env(monkeypatch, model="openai/gpt-4o-mini")
+    question = "Which directory should I search? Use a relative path."
+    model_payloads: list[dict[str, object]] = []
+    summarize_requests: list[str] = []
+    raw_responses = [
+        json.dumps(
+            {
+                "command": None,
+                "explanation": "I cannot tell which directory you mean.",
+                "reads_only": True,
+                "clarification": question,
+                "flag_breakdown": None,
+            }
+        ),
+        json.dumps(
+            {
+                "command": "find src -type f -name '*.py'",
+                "explanation": "List Python files in src.",
+                "reads_only": True,
+                "clarification": None,
+                "flag_breakdown": None,
+            }
+        ),
+    ]
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        model_payloads.append(json.loads(messages[1]["content"]))
+        return raw_responses.pop(0)
+
+    def fake_summarize(prompt: str, result: ExecutionResult, model: str) -> str:
+        summarize_requests.append(prompt)
+        return "ok"
+
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(llm_module, "_call_model", fake_call)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
+    )
+    monkeypatch.setattr(cli, "summarize_output", fake_summarize)
+
+    result = runner.invoke(cli.app, ["-i"], input="find python files\nsrc\nexit\n")
+    assert result.exit_code == 0
+    assert "type 'cancel' to clear it" in result.output
+    assert len(model_payloads) == 2
+    assert model_payloads[1]["request"] == "src"
+    assert model_payloads[1]["clarification"] == {
+        "original_request": "find python files",
+        "previous_user_answers": [],
+    }
+    assert model_payloads[1]["untrusted_prior_question"] == question
+    assert summarize_requests == ["find python files | src"]
+    assert "Which directory should I search?" not in summarize_requests[0]
+    assert "Use a relative path." not in summarize_requests[0]
+
+
+def test_interactive_refusal_with_followup_prose_skips_pending_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shell_sensei.models import ClarificationContext
+
+    _patch_basic_env(monkeypatch)
+    seen_calls: list[tuple[str, ClarificationContext | None]] = []
+    suggestions = [
+        CommandSuggestion(
+            command=None,
+            explanation="I won't delete system files.",
+            reads_only=True,
+            clarification="Would you like to list them instead? Use a relative path.",
+        ),
+        CommandSuggestion(
+            command="ls",
+            explanation="List files.",
+            reads_only=True,
+        ),
+    ]
+
+    def fake_propose(
+        prompt: str,
+        ctx: Context,
+        model: str,
+        *,
+        prior_clarification: ClarificationContext | None = None,
+    ) -> CommandSuggestion:
+        seen_calls.append((prompt, prior_clarification))
+        return suggestions.pop(0)
+
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "ok")
+
+    result = runner.invoke(cli.app, ["-i"], input="delete /etc\nlist files\nexit\n")
+    assert result.exit_code == 0
+    assert "type 'cancel' to clear it" not in result.output
+    assert seen_calls == [("delete /etc", None), ("list files", None)]
+
+
+def test_interactive_missing_detail_explanation_retains_single_pending_question(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shell_sensei.models import ClarificationContext
+
+    _patch_basic_env(monkeypatch)
+    seen_calls: list[tuple[str, ClarificationContext | None]] = []
+    summarize_requests: list[str] = []
+    suggestions = [
+        CommandSuggestion(
+            command=None,
+            explanation="Cannot run without a directory.",
+            reads_only=True,
+            clarification="Which directory should I search?",
+        ),
+        CommandSuggestion(
+            command="find src -type f -name '*.py'",
+            explanation="List Python files in src.",
+            reads_only=True,
+        ),
+    ]
+
+    def fake_propose(
+        prompt: str,
+        ctx: Context,
+        model: str,
+        *,
+        prior_clarification: ClarificationContext | None = None,
+    ) -> CommandSuggestion:
+        seen_calls.append((prompt, prior_clarification))
+        return suggestions.pop(0)
+
+    def fake_summarize(prompt: str, result: ExecutionResult, model: str) -> str:
+        summarize_requests.append(prompt)
+        return "ok"
+
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
+    )
+    monkeypatch.setattr(cli, "summarize_output", fake_summarize)
+
+    result = runner.invoke(cli.app, ["-i"], input="find python files\nsrc\nexit\n")
+    assert result.exit_code == 0
+    assert "type 'cancel' to clear it" in result.output
+    assert seen_calls[1] == (
+        "src",
+        ClarificationContext(
+            original_request="find python files",
+            answers=[],
+            question="Which directory should I search?",
+        ),
+    )
+    assert summarize_requests == ["find python files | src"]
+    assert "Which directory should I search?" not in summarize_requests[0]
+
+
+def test_interactive_loop_releases_obsolete_pending_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import weakref
+
+    from shell_sensei.models import ClarificationContext
+
+    _patch_basic_env(monkeypatch)
+    tracked_questions = {
+        "Which directory? (pending-gc-1)",
+        "Which extension? (pending-gc-2)",
+        "Which folder? (pending-gc-3)",
+    }
+    pending_refs: list[weakref.ReferenceType[ClarificationContext]] = []
+    live_at_each_input: list[tuple[list[str], list[bool]]] = []
+    inputs = iter(["find files", "src", "cancel", "find again", "tests", "exit"])
+    suggestions = [
+        CommandSuggestion(
+            command=None,
+            explanation="Need directory.",
+            reads_only=True,
+            clarification="Which directory? (pending-gc-1)",
+        ),
+        CommandSuggestion(
+            command=None,
+            explanation="Need extension.",
+            reads_only=True,
+            clarification="Which extension? (pending-gc-2)",
+        ),
+        CommandSuggestion(
+            command=None,
+            explanation="Need folder.",
+            reads_only=True,
+            clarification="Which folder? (pending-gc-3)",
+        ),
+        CommandSuggestion(
+            command="ls tests",
+            explanation="List tests.",
+            reads_only=True,
+        ),
+    ]
+
+    def fake_input(_prompt: str = "") -> str:
+        gc.collect()
+        live_questions = sorted(
+            obj.question
+            for obj in gc.get_objects()
+            if isinstance(obj, ClarificationContext) and obj.question in tracked_questions
+        )
+        live_at_each_input.append((live_questions, [ref() is not None for ref in pending_refs]))
+        return next(inputs)
+
+    def fake_propose(
+        prompt: str,
+        ctx: Context,
+        model: str,
+        *,
+        prior_clarification: ClarificationContext | None = None,
+    ) -> CommandSuggestion:
+        if prior_clarification is not None:
+            pending_refs.append(weakref.ref(prior_clarification))
+        return suggestions.pop(0)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "ok")
+
+    result = runner.invoke(cli.app, ["-i"])
+    assert result.exit_code == 0
+    assert len(pending_refs) == 2
+    assert live_at_each_input == [
+        ([], []),
+        (["Which directory? (pending-gc-1)"], []),
+        (["Which extension? (pending-gc-2)"], [False]),
+        ([], [False]),
+        (["Which folder? (pending-gc-3)"], [False]),
+        ([], [False, False]),
+    ]

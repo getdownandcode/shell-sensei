@@ -28,7 +28,14 @@ from shell_sensei.doctor import (
 )
 from shell_sensei.executor import run_command
 from shell_sensei.llm import LLMError, propose_command, summarize_output
-from shell_sensei.models import AppConfig, Context, ExecutionResult, Verdict
+from shell_sensei.models import (
+    AppConfig,
+    ClarificationContext,
+    Context,
+    ExecutionResult,
+    Verdict,
+    classify_no_command,
+)
 from shell_sensei.safety import classify
 from shell_sensei.ui import (
     confirm_execution,
@@ -174,6 +181,14 @@ def _format_execution_failure(result: ExecutionResult) -> str:
     )
 
 
+def _format_user_request(prompt: str, pending: ClarificationContext | None) -> str:
+    """Build user-authored request text for summarization without model-authored questions."""
+    if pending is None:
+        return prompt
+    parts = [pending.original_request, *pending.answers, prompt]
+    return " | ".join(part for part in parts if part)
+
+
 def _process_prompt(
     prompt: str,
     *,
@@ -182,32 +197,47 @@ def _process_prompt(
     yes: bool,
     raw: bool,
     explain: bool,
-) -> int:
+    pending: ClarificationContext | None = None,
+) -> tuple[int, ClarificationContext | None]:
     """Process one prompt through proposal, safety gate, execution, and summary."""
     env_ctx: Context = detect_context()
 
     try:
-        suggestion = propose_command(prompt, env_ctx, model)
+        if pending is None:
+            suggestion = propose_command(prompt, env_ctx, model)
+        else:
+            suggestion = propose_command(prompt, env_ctx, model, prior_clarification=pending)
     except LLMError as exc:
         print_error(str(exc))
         _maybe_echo_key_hint(model, env_ctx.shell)
-        return 1
+        return 1, None
 
     if suggestion.command is None or not suggestion.command.strip():
         print_clarification(suggestion.clarification or suggestion.explanation)
-        return 0
+        if classify_no_command(suggestion) == "clarification":
+            question = (suggestion.clarification or "").strip()
+            if pending is None:
+                next_pending = ClarificationContext(original_request=prompt, question=question)
+            else:
+                next_pending = ClarificationContext(
+                    original_request=pending.original_request,
+                    answers=[*pending.answers, prompt],
+                    question=question,
+                )
+            return 0, next_pending
+        return 0, None
 
     command = suggestion.command.strip()
     if "\n" in command or "\r" in command:
         print_error("Refusing multi-line command proposed by the model.")
-        return 1
+        return 1, None
     verdict = _escalate_if_mutating(classify(command, env_ctx), suggestion.reads_only)
     print_command_plan(suggestion, verdict, show_explain=explain)
 
     if verdict.level == "blocked":
         reasons = "; ".join(verdict.reasons) if verdict.reasons else "blocked by safety gate"
         print_error(f"Refusing to run blocked command ({reasons}).")
-        return 2
+        return 2, None
 
     if verdict.touches_sensitive_data:
         typer.echo(
@@ -217,24 +247,24 @@ def _process_prompt(
 
     if dry_run:
         typer.echo("Dry-run: command not executed.")
-        return 0
+        return 0, None
 
     if verdict.level == "caution" and not yes and not confirm_execution(command):
         typer.echo("Cancelled; command not executed.")
-        return 3
+        return 3, None
 
     result = run_command(command, shell=env_ctx.shell, cwd=env_ctx.cwd, stream=True)
     if result.interrupted:
         print_error(_format_execution_failure(result))
-        return 3
+        return 3, None
 
     if result.timed_out:
         print_error(_format_execution_failure(result))
-        return 4
+        return 4, None
 
     if not (raw or verdict.touches_sensitive_data):
         try:
-            summary = summarize_output(prompt, result, model)
+            summary = summarize_output(_format_user_request(prompt, pending), result, model)
         except LLMError as exc:
             print_error(f"Could not summarize output: {exc}")
         else:
@@ -245,9 +275,9 @@ def _process_prompt(
 
     if result.returncode != 0:
         print_error(_format_execution_failure(result))
-        return 4
+        return 4, None
 
-    return 0
+    return 0, None
 
 
 def _run_prompt_workflow(
@@ -261,7 +291,7 @@ def _run_prompt_workflow(
 ) -> None:
     """Orchestrate one-shot config loading, model resolution, banner, and prompt execution."""
     resolved_model = _start_session(model)
-    code = _process_prompt(
+    code, _ = _process_prompt(
         prompt,
         model=resolved_model,
         dry_run=dry_run,
@@ -283,7 +313,8 @@ def _run_interactive_workflow(
     """Run an interactive prompt loop sharing session options across requests.
 
     ``--yes`` is deliberately not carried across requests: it approves one
-    request only, so every caution command in the loop asks again.
+    request only, so every caution command in the loop asks again. Only a
+    single pending clarifying question is held in memory for the next reply.
     """
     resolved_model = _start_session(model)
     typer.echo("Interactive mode: type 'exit' or 'quit' (or press Ctrl-D/Ctrl-C) to leave.")
@@ -293,10 +324,12 @@ def _run_interactive_workflow(
             "caution command will ask for confirmation."
         )
 
+    pending: ClarificationContext | None = None
     while True:
         try:
             raw_line = input("sensei> ")
         except (EOFError, KeyboardInterrupt):
+            pending = None
             typer.echo()
             break
 
@@ -304,16 +337,29 @@ def _run_interactive_workflow(
         if not line:
             continue
         if line.lower() in ("exit", "quit"):
+            pending = None
             break
+        if pending is not None and line.lower() == "cancel":
+            pending = None
+            typer.echo("Pending clarification cancelled.")
+            continue
 
-        _process_prompt(
-            line,
-            model=resolved_model,
-            dry_run=dry_run,
-            yes=False,
-            raw=raw,
-            explain=explain,
-        )
+        prior_pending = pending
+        pending = None
+        try:
+            _code, pending = _process_prompt(
+                line,
+                model=resolved_model,
+                dry_run=dry_run,
+                yes=False,
+                raw=raw,
+                explain=explain,
+                pending=prior_pending,
+            )
+        finally:
+            prior_pending = None
+        if pending is not None:
+            typer.echo("Reply to answer, or type 'cancel' to clear it.")
 
 
 def _save_validated_model(value: str) -> None:
