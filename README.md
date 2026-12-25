@@ -1,84 +1,58 @@
-# shell-sensei
+# Shell Sensei
 
-Forget the command, not what you want to do. Shell Sensei turns plain English into a reviewed command for your OS and shell that you can copy, refine, or deliberately run.
+Don't remember a terminal command? Open `sensei` in your project and describe what you need. It suggests a command for your shell. **You decide whether to copy it, run it, or change it.**
 
-## Quickstart
+## Quick start
 
-Install with [pipx](https://pipx.pypa.io/) or run `uv tool install shell-sensei`.
+You need Python 3.10+, Git, [uv](https://docs.astral.sh/uv/) and an API key for one supported provider.
 
-```bash
-pipx install shell-sensei
-export OPENAI_API_KEY='YOUR_KEY_HERE'
-sensei config --model openai/gpt-4o-mini
-sensei doctor
+**1. Install the interactive version from `main`:**
+
+```sh
+uv tool install "git+https://github.com/getdownandcode/shell-sensei.git@main"
+```
+
+For the published release instead, use `pipx install shell-sensei`. The examples below target `main`.
+
+**2. Set up one model.** For example, with Groq in Bash or Zsh:
+
+```sh
+# Paste your Groq key at the hidden prompt, then press Enter.
+printf 'Groq API key: '; read -rs GROQ_API_KEY; printf '\n'
+export GROQ_API_KEY
+sensei config --model groq/openai/gpt-oss-120b
+```
+
+The config saves only the model name. To use another provider, set its key instead: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY` (also accepts `GOOGLE_API_KEY`). Then run `sensei config --model <provider/model>` with a model your account can access. If setup fails, `sensei doctor` checks the key and contacts the provider.
+
+**3. Start in the directory where you want to work:**
+
+```sh
 sensei
 ```
 
-Inside the session, describe the task and use ordinary language to correct it:
+## What a session looks like
 
 ```text
-sensei> last five commits shorter version pls
+sensei> last five commits, short version
 git log -5 --oneline
-  why       Five commits, one line each.
-  safety    safe
 Copy [c] / Run [r] / Skip [s] / Or type a correction
-sensei> actually 3
-git log -3 --oneline
-...
-sensei> c
-Copied to clipboard.
+
+sensei> actually only three
+git log -n 3 --oneline
+Copy [c] / Run [r] / Skip [s] / Or type a correction
 ```
 
-Illustrative output. Copy uses macOS clipboard support (with a manual-copy fallback on other systems); Run executes the reviewed command in the current directory, while Skip clears the candidate. No automatic execution in interactive mode. Type `exit` to leave. With redirected input or output, bare `sensei` prints help; explicit `--interactive` starts a session with flags.
+Example output is shortened. Type **`c`** to copy (native clipboard on macOS, manual copy elsewhere), **`r`** to run in this directory, or **`s`** to discard. If Sensei asks a question, answer in the same session. Type `exit` when done.
 
-For existing scripts and one-shot requests, `sensei --dry-run "show the current working directory"` previews without executing. One-shot requests **without** `--dry-run` retain their existing execution behavior.
+## Safety and privacy
 
-## How commands are handled
+- **Interactive mode never runs a suggestion automatically.** Caution commands need confirmation even to copy. Blocked or sensitive suggestions are withheld. Always read the command yourself.
+- **One-shot mode is different:** `sensei "…"` can run a safe command immediately. Use `sensei --dry-run "show disk usage"` to preview only.
+- Your model provider receives the request, current directory, OS, shell and available tool names. After a run it may also receive redacted output for a summary. Use `sensei --interactive --raw` to keep output local; the request still goes to the provider.
 
-| Verdict | Interactive | One-shot |
-| --- | --- | --- |
-| `safe` | Copy or explicitly Run. | Runs automatically. |
-| `caution` | Explicit approval to Copy or Run. | Asks for confirmation. |
-| `blocked` | Candidate withheld. | Refuses execution even with `--yes`. |
+## Learn more
 
-Interactive mode also withholds sensitive, credential-bearing and invalid candidates. Clipboard text has no newline, and copying never runs a command. Commands are tailored to the detected shell; review them again if pasting elsewhere.
+[Provider and CLI reference](docs/development.md#model-selection) · [Saved recipes](docs/development.md#recipes) · [Safety rules](docs/safety-gate.md) · [Architecture and data flow](docs/architecture.md) · [Evaluation results](docs/eval-results.md)
 
-The rules analyze command text and provide a best-effort guardrail. Review the command before approving it. Use `--dry-run` to preview, `--explain` to see the flag breakdown, and `--raw` to keep command output local. See the [safety rules](docs/safety-gate.md) for details.
-
-The provider receives your prompt, OS, shell, working directory, and detected tool names when proposing a command. For summaries, it also receives the exit status and a size-limited, redacted copy of complete output. Output from sensitive commands and incomplete captures stays local. Redaction is best effort, so use `--raw` when working with private data. See [what is sent to the model](docs/architecture.md#what-is-sent-to-the-model).
-
-## Providers and commands
-
-Model selection checks `--model`, then the saved model, then the supported API-key environment variables. API keys belong in your environment. `sensei config` saves the model name.
-
-| Provider | Environment variable | Example model |
-| --- | --- | --- |
-| Gemini | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini/gemini-2.5-flash` |
-| OpenAI | `OPENAI_API_KEY` | `openai/gpt-4o-mini` |
-| Anthropic | `ANTHROPIC_API_KEY` | `anthropic/claude-haiku-4-5` |
-| Groq | `GROQ_API_KEY` | `groq/openai/gpt-oss-20b` |
-
-Run `sensei config --show` to see the active model and `sensei --help` for flags. The [CLI contract](docs/development.md#cli-contract) documents exit codes and interactive behavior.
-
-## Saved recipes
-
-Preview, list, or deliberately save literal named commands in a local TOML file without executing them or calling a model:
-
-```bash
-sensei recipes save git-status "git status -s" --file ./recipes.toml
-sensei recipes list --file ./recipes.toml
-sensei recipes preview git-status --file ./recipes.toml
-```
-
-`sensei recipes save` previews the exact name, command, and target, then requires explicit confirmation. It rejects duplicate names and refuses blocked, sensitive, or credential-bearing commands while preserving existing recipes and comments.
-
-## Develop from source
-
-```bash
-git clone https://github.com/getdownandcode/shell-sensei.git
-cd shell-sensei
-uv sync
-uv run sensei --version
-```
-
-Read the [contributing guide](CONTRIBUTING.md) to find your way around the code and run the checks. Report security issues through the channel in the [security policy](SECURITY.md). Shell Sensei is [MIT licensed](LICENSE).
+[Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md) · [MIT license](LICENSE)
