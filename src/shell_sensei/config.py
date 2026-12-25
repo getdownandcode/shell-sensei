@@ -96,13 +96,10 @@ def loads_toml(text: str) -> dict[str, Any]:
 def read_toml_file(path: Path) -> dict[str, Any]:
     """Read and parse a TOML file using the repo's stdlib tomllib or tomli backend."""
     try:
-        with path.open("rb") as fh:
-            data = tomllib.load(fh)
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        text = path.read_bytes().decode("utf-8")
+        return loads_toml(text)
+    except (UnicodeDecodeError, TOMLDecodeFailure) as exc:
         raise TOMLDecodeFailure(f"Invalid TOML syntax in '{path}'.") from exc
-    if not isinstance(data, dict):
-        raise TOMLDecodeFailure(f"Invalid TOML syntax in '{path}'.")
-    return data
 
 
 def config_path() -> Path:

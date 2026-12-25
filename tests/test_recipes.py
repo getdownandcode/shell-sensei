@@ -401,6 +401,21 @@ def test_save_recipe_new_file_round_trips_quotes_backslashes_and_unicode(tmp_pat
     assert [path.name for path in target.parent.iterdir()] == ["recipes.toml"]
 
 
+def test_save_recipe_round_trips_valid_controls_and_unicode(tmp_path: Path) -> None:
+    target = tmp_path / "recipes.toml"
+    name = "café-🚀"
+    command = "echo '\t\x01\x08\x0e\x1f\x7f\u0080\u009f café 中文 🚀'"
+
+    save_recipe(preview_recipe_save(name, command, target, _ctx()))
+
+    raw = target.read_text(encoding="utf-8")
+    assert "\\u007f" in raw.lower()
+    assert "\x7f" not in raw
+    assert "café" in raw
+    assert "🚀" in raw
+    assert load_recipes(target) == {name: command}
+
+
 def test_save_recipe_preserves_existing_recipes_comments_and_crlf(tmp_path: Path) -> None:
     target = tmp_path / "recipes.toml"
     original = (

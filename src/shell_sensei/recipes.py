@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -139,29 +140,9 @@ def _is_utf8_text(text: str) -> bool:
 
 def _toml_basic_string(value: str) -> str:
     """Encode a literal value as a TOML basic string that round-trips exactly."""
-    escapes = {
-        '"': '\\"',
-        "\\": "\\\\",
-        "\b": "\\b",
-        "\t": "\\t",
-        "\n": "\\n",
-        "\f": "\\f",
-        "\r": "\\r",
-    }
-    parts: list[str] = ['"']
-    for ch in value:
-        if ch in escapes:
-            parts.append(escapes[ch])
-            continue
-        code = ord(ch)
-        if 0xD800 <= code <= 0xDFFF:
-            raise RecipeError("Recipe text must be valid Unicode.")
-        if code < 0x20 or 0x7F <= code <= 0x9F:
-            parts.append(f"\\u{code:04X}")
-        else:
-            parts.append(ch)
-    parts.append('"')
-    return "".join(parts)
+    if not _is_utf8_text(value):
+        raise RecipeError("Recipe text must be valid Unicode.")
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007F")
 
 
 def _render_recipe_entry(name: str, command: str) -> str:

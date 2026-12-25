@@ -2087,7 +2087,9 @@ def test_recipes_preview_displays_literal_command_verdict_and_reasons(
     assert seen_contexts[-1] == zsh_ctx
 
 
-def test_recipes_error_cases_exit_one_and_require_file(tmp_path: Path) -> None:
+def test_recipes_error_cases_exit_one_and_require_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     missing = tmp_path / "missing.toml"
     missing_list = runner.invoke(cli.app, ["recipes", "list", "--file", str(missing)])
     assert missing_list.exit_code == 1
@@ -2099,11 +2101,22 @@ def test_recipes_error_cases_exit_one_and_require_file(tmp_path: Path) -> None:
     assert missing_preview.exit_code == 1
     assert "not found" in missing_preview.output.lower()
 
+    from rich.console import Console
+
+    from shell_sensei import ui
+
     bad = tmp_path / "bad.toml"
     bad.write_text("[recipes]\nstatus = 123\n", encoding="utf-8")
-    bad_list = runner.invoke(cli.app, ["recipes", "list", "--file", str(bad)])
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            ui,
+            "_default_console",
+            Console(stderr=True, force_terminal=False, color_system=None, width=24),
+        )
+        bad_list = runner.invoke(cli.app, ["recipes", "list", "--file", str(bad)])
     assert bad_list.exit_code == 1
-    assert "must be a string" in bad_list.output.lower()
+    normalized_bad = re.sub(r"\s+", " ", bad_list.output).lower()
+    assert "must be a string" in normalized_bad
 
     valid = tmp_path / "valid.toml"
     valid.write_text('[recipes]\nstatus = "git status"\n', encoding="utf-8")

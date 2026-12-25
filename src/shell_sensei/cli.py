@@ -347,7 +347,6 @@ def _run_interactive_workflow(
         try:
             raw_line = input("sensei> ")
         except (EOFError, KeyboardInterrupt):
-            pending = None
             typer.echo()
             break
 
@@ -355,27 +354,21 @@ def _run_interactive_workflow(
         if not line:
             continue
         if line.lower() in ("exit", "quit"):
-            pending = None
             break
         if pending is not None and line.lower() == "cancel":
             pending = None
             typer.echo("Pending clarification cancelled.")
             continue
 
-        prior_pending = pending
-        pending = None
-        try:
-            _code, pending = _process_prompt(
-                line,
-                model=resolved_model,
-                dry_run=dry_run,
-                yes=False,
-                raw=raw,
-                explain=explain,
-                pending=prior_pending,
-            )
-        finally:
-            prior_pending = None
+        _code, pending = _process_prompt(
+            line,
+            model=resolved_model,
+            dry_run=dry_run,
+            yes=False,
+            raw=raw,
+            explain=explain,
+            pending=pending,
+        )
         if pending is not None:
             typer.echo("Reply to answer, or type 'cancel' to clear it.")
 
