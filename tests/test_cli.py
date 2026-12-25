@@ -2836,8 +2836,11 @@ def test_interactive_raw_and_dry_run_explicit_actions(monkeypatch: pytest.Monkey
     assert "Dry-run: command not executed." in dry.output
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal")
 def test_bare_cli_over_real_pty_with_stubbed_provider() -> None:
+    # The runtime guard also lets mypy narrow POSIX-only pty APIs on Windows.
+    if sys.platform == "win32":
+        pytest.skip("POSIX pseudo-terminal")
+
     import os
     import pty
     import select
