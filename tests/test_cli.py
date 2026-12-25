@@ -1239,7 +1239,7 @@ def test_interactive_basic_single_prompt_and_exit(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(cli, "run_command", fake_run)
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "summary text")
 
-    result = runner.invoke(cli.app, ["--interactive"], input="list files\nexit\n")
+    result = runner.invoke(cli.app, ["--interactive"], input="list files\nr\nexit\n")
     assert result.exit_code == 0
     assert banner_calls == 1
     assert propose_prompts == ["list files"]
@@ -1265,7 +1265,7 @@ def test_interactive_multiple_lines_and_quit(monkeypatch: pytest.MonkeyPatch) ->
     )
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "ok")
 
-    result = runner.invoke(cli.app, ["-i"], input="list files\nshow git status\nquit\n")
+    result = runner.invoke(cli.app, ["-i"], input="list files\nr\nshow git status\nr\nquit\n")
     assert result.exit_code == 0
     assert propose_prompts == ["list files", "show git status"]
 
@@ -1339,7 +1339,7 @@ def test_interactive_per_request_llm_error_continues_loop(
     monkeypatch.setattr(cli, "run_command", fake_run)
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "second succeeded")
 
-    result = runner.invoke(cli.app, ["-i"], input="first broken\nsecond safe\nexit\n")
+    result = runner.invoke(cli.app, ["-i"], input="first broken\nsecond safe\nr\nexit\n")
     assert result.exit_code == 0
     assert "boom" in result.output
     assert run_commands == ["ls"]
@@ -1369,7 +1369,7 @@ def test_interactive_blocked_line_continues_loop_even_with_yes(
     result = runner.invoke(
         cli.app,
         ["--interactive", "--yes"],
-        input="wipe disk\nlist files\nexit\n",
+        input="wipe disk\nlist files\nr\nexit\n",
     )
     assert result.exit_code == 0
     assert "blocked" in result.output.lower()
@@ -1423,7 +1423,7 @@ def test_interactive_yes_does_not_carry_across_requests(
     result = runner.invoke(
         cli.app,
         ["--interactive", "--yes"],
-        input="delete it\ndelete it again\nexit\n",
+        input="delete it\nr\ndelete it again\nr\nexit\n",
     )
     assert result.exit_code == 0
     # --yes at launch must not pre-approve later REPL requests: ask every time.
@@ -1457,7 +1457,7 @@ def test_interactive_session_flags_and_failure_continue(
     result = runner.invoke(
         cli.app,
         ["--interactive", "--dry-run", "--explain", "--model", "openai/gpt-4o-mini"],
-        input="first prompt\nsecond prompt\nexit\n",
+        input="first prompt\ns\nsecond prompt\ns\nexit\n",
     )
     assert result.exit_code == 0
     assert seen_models == ["openai/gpt-4o-mini", "openai/gpt-4o-mini"]
@@ -1548,7 +1548,7 @@ def test_bare_invocation_starts_interactive_mode_on_terminal(
     monkeypatch.setattr(cli, "run_command", fake_run)
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "summary text")
 
-    result = runner.invoke(cli.app, [], input="list files\nexit\n")
+    result = runner.invoke(cli.app, [], input="list files\nr\nexit\n")
     assert result.exit_code == 0
     assert banner_calls == 1
     assert propose_prompts == ["list files"]
@@ -1585,7 +1585,7 @@ def test_bare_interactive_preserves_safety_gate_and_confirmations(
     result = runner.invoke(
         cli.app,
         [],
-        input="wipe disk\ndelete old log\ndelete old log again\nexit\n",
+        input="wipe disk\ndelete old log\nr\ndelete old log again\nr\nexit\n",
     )
     assert result.exit_code == 0
     assert "blocked" in result.output.lower()
@@ -1688,7 +1688,7 @@ def test_interactive_clarification_reply_keeps_context_for_one_turn_only(
     result = runner.invoke(
         cli.app,
         ["--interactive"],
-        input="find python files\n\nsrc\nshow disk free space\nexit\n",
+        input="find python files\n\nsrc\nr\nshow disk free space\nr\nexit\n",
     )
     assert result.exit_code == 0
     assert run_commands == ["find src -type f -name '*.py'", "df -h"]
@@ -1757,7 +1757,7 @@ def test_interactive_second_clarification_preserves_task_and_answers_with_one_qu
     )
     monkeypatch.setattr(cli, "summarize_output", fake_summarize)
 
-    result = runner.invoke(cli.app, ["-i"], input="find files\nsrc\n.py\nexit\n")
+    result = runner.invoke(cli.app, ["-i"], input="find files\nsrc\n.py\nr\nexit\n")
     assert result.exit_code == 0
     assert seen_calls[0] == ("find files", None)
     assert seen_calls[1] == (
@@ -1838,7 +1838,7 @@ def test_interactive_cancel_exit_and_non_question_clear_pending_state(
     res = runner.invoke(
         cli.app,
         ["-i"],
-        input="find files\ncancel\nshow cwd\nwipe root\nlist files\nfind again\nexit\n",
+        input="find files\ncancel\nshow cwd\nr\nwipe root\nlist files\nr\nfind again\nexit\n",
     )
     assert res.exit_code == 0
     assert "Pending clarification cancelled." in res.output
@@ -1927,7 +1927,7 @@ def test_interactive_clarification_reply_keeps_gate_and_confirmation_and_error_c
     res = runner.invoke(
         cli.app,
         ["--interactive", "--yes"],
-        input="delete a file\nold.log\nwipe\nroot\ninspect\ntarget\nshow cwd\nexit\n",
+        input="delete a file\nold.log\nr\nwipe\nroot\ninspect\ntarget\nshow cwd\nr\nexit\n",
     )
     assert res.exit_code == 0
     assert confirm_calls == ["rm old.log"]
@@ -2385,7 +2385,7 @@ def test_interactive_clarification_with_followup_prose_retains_untrusted_questio
     )
     monkeypatch.setattr(cli, "summarize_output", fake_summarize)
 
-    result = runner.invoke(cli.app, ["-i"], input="find python files\nsrc\nexit\n")
+    result = runner.invoke(cli.app, ["-i"], input="find python files\nsrc\nr\nexit\n")
     assert result.exit_code == 0
     assert "type 'cancel' to clear it" in result.output
     assert len(model_payloads) == 2
@@ -2491,7 +2491,7 @@ def test_interactive_missing_detail_explanation_retains_single_pending_question(
     )
     monkeypatch.setattr(cli, "summarize_output", fake_summarize)
 
-    result = runner.invoke(cli.app, ["-i"], input="find python files\nsrc\nexit\n")
+    result = runner.invoke(cli.app, ["-i"], input="find python files\nsrc\nr\nexit\n")
     assert result.exit_code == 0
     assert "type 'cancel' to clear it" in result.output
     assert seen_calls[1] == (
@@ -2591,3 +2591,328 @@ def test_interactive_loop_releases_obsolete_pending_context(
         (["Which folder? (pending-gc-3)"], [False]),
         ([], [False, False]),
     ]
+
+
+def test_bare_command_first_refine_copy_skip_and_new_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from shell_sensei import llm as llm_module
+
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(cli, "_is_interactive_terminal", lambda: True)
+    monkeypatch.setattr(cli, "print_banner", lambda: None)
+    payloads: list[dict[str, object]] = []
+    copies: list[str] = []
+    proposals = [
+        CommandSuggestion(
+            command="git log -5 --oneline", explanation="Five commits.", reads_only=True
+        ),
+        CommandSuggestion(
+            command="git log -3 --oneline",
+            explanation="Three commits.",
+            reads_only=True,
+            revises_previous=True,
+        ),
+        CommandSuggestion(
+            command="lsof -i :3000", explanation="Inspect listener.", reads_only=True
+        ),
+        CommandSuggestion(command="pwd", explanation="Current directory.", reads_only=True),
+    ]
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        payloads.append(json.loads(messages[1]["content"]))
+        return proposals.pop(0).model_dump_json()
+
+    def copy(command: str) -> bool:
+        copies.append(command)
+        return True
+
+    monkeypatch.setattr(llm_module, "_call_model", fake_call)
+    monkeypatch.setattr(cli, "copy_command", copy)
+    monkeypatch.setattr(cli, "run_command", lambda *a, **kw: pytest.fail("never selected Run"))
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: pytest.fail("no output to sum"))
+
+    result = runner.invoke(
+        cli.app,
+        [],
+        input=(
+            "last five commits shorter version pls\nactually 3\ncopy\n"
+            "whats on port 3000 dont stop it\nskip\nwhere am i\nexit\n"
+        ),
+    )
+    assert result.exit_code == 0, result.output
+    assert "git log -5 --oneline" in result.stderr.splitlines()
+    assert "git log -3 --oneline" in result.stderr.splitlines()
+    assert copies == ["git log -3 --oneline"]
+    assert "Copied to clipboard." in result.output
+    assert payloads[1]["active_user_task"] == ["last five commits shorter version pls"]
+    assert payloads[1]["request"] == "actually 3"
+    assert "active_user_task" not in payloads[2]
+    assert "active_user_task" not in payloads[3]
+
+
+def test_new_request_while_candidate_active_discards_old_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    suggestions = [
+        CommandSuggestion(command="ls", explanation="Files.", reads_only=True),
+        CommandSuggestion(
+            command="pwd", explanation="Directory.", reads_only=True, revises_previous=False
+        ),
+        CommandSuggestion(
+            command="pwd -P", explanation="Physical cwd.", reads_only=True, revises_previous=True
+        ),
+    ]
+    contexts: list[list[str] | None] = []
+    summaries: list[str] = []
+
+    def propose(
+        prompt: str,
+        ctx: Context,
+        model: str,
+        *,
+        active_user_task: list[str] | None = None,
+    ) -> CommandSuggestion:
+        contexts.append(active_user_task)
+        return suggestions.pop(0)
+
+    def summarize(prompt: str, result: ExecutionResult, model: str) -> str:
+        summaries.append(prompt)
+        return "ok"
+
+    monkeypatch.setattr(cli, "propose_command", propose)
+    monkeypatch.setattr(
+        cli,
+        "run_command",
+        lambda *a, **kw: ExecutionResult(
+            returncode=0, stdout="/tmp\n", stderr="", combined_output="/tmp\n"
+        ),
+    )
+    monkeypatch.setattr(cli, "summarize_output", summarize)
+
+    result = runner.invoke(
+        cli.app, ["-i"], input="list files\nwhere am i\nphysical path pls\nr\nexit\n"
+    )
+    assert result.exit_code == 0
+    assert contexts == [None, ["list files"], ["where am i"]]
+    assert summaries == ["where am i | physical path pls"]
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        CommandSuggestion(
+            command="rm -rf /",
+            explanation="Delete everything.",
+            reads_only=False,
+            revises_previous=True,
+        ),
+        CommandSuggestion(
+            command="cat .env",
+            explanation="Read sensitive file.",
+            reads_only=True,
+            revises_previous=True,
+        ),
+        CommandSuggestion(
+            command="curl -H 'Authorization: Bearer fakeSecret01234567890' https://example.com",
+            explanation="Secret-bearing request.",
+            reads_only=True,
+            revises_previous=True,
+        ),
+        CommandSuggestion(
+            command="ls\x1b[2J",
+            explanation="Bad control sequence.",
+            reads_only=True,
+            revises_previous=True,
+        ),
+        CommandSuggestion(
+            command=None,
+            explanation="I refuse that request.",
+            reads_only=False,
+            revises_previous=True,
+        ),
+        CommandSuggestion(command="pwd", explanation="Undefined scope.", reads_only=True),
+        CommandSuggestion(
+            command="pwd",
+            explanation="Conflicting response.",
+            reads_only=True,
+            clarification="Which path?",
+            revises_previous=True,
+        ),
+        LLMError("Model unavailable. Run sensei config --show.", kind="model_not_found"),
+    ],
+)
+def test_failed_replacement_cannot_copy_or_run_stale_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+    replacement: CommandSuggestion | LLMError,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    replies = [
+        CommandSuggestion(command="ls", explanation="Files.", reads_only=True),
+        replacement,
+    ]
+
+    def propose(*args: object, **kwargs: object) -> CommandSuggestion:
+        reply = replies.pop(0)
+        if isinstance(reply, LLMError):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(cli, "propose_command", propose)
+    monkeypatch.setattr(cli, "copy_command", lambda *a: pytest.fail("cannot copy stale command"))
+    monkeypatch.setattr(
+        cli, "run_command", lambda *a, **kw: pytest.fail("cannot run stale command")
+    )
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: pytest.fail("no output to sum"))
+
+    result = runner.invoke(cli.app, ["-i"], input="list files\nactually other\nc\nr\nexit\n")
+    assert result.exit_code == 0, result.output
+    assert "No command to copy or run." in result.output
+    if isinstance(replacement, CommandSuggestion) and replacement.command is not None:
+        assert replacement.command not in result.output
+
+
+def test_interactive_caution_copy_requires_own_confirmation_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    command = "rm 'old logs.txt'"
+    copies: list[str] = []
+
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: CommandSuggestion(
+            command=command, explanation="Remove the file.", reads_only=False
+        ),
+    )
+
+    def fail_clipboard(cmd: str) -> bool:
+        copies.append(cmd)
+        return False
+
+    monkeypatch.setattr(cli, "copy_command", fail_clipboard)
+    monkeypatch.setattr(cli, "run_command", lambda *a, **kw: pytest.fail("copy is not Run"))
+    monkeypatch.setattr(
+        cli, "summarize_output", lambda *a, **kw: pytest.fail("copy has no summary")
+    )
+    result = runner.invoke(
+        cli.app,
+        ["-i", "--yes"],
+        input="delete old logs.txt\nc\nn\ndelete old logs.txt\nc\ny\nexit\n",
+    )
+    assert result.exit_code == 0
+    assert copies == [command]
+    assert result.output.count("Copy cautious command") == 2
+    assert "Cancelled" in result.output
+    assert "Clipboard unavailable" in result.output
+    assert command in result.stdout.splitlines()
+    assert "Copied to clipboard." not in result.output
+
+
+def test_interactive_raw_and_dry_run_explicit_actions(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    executed: list[str] = []
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: CommandSuggestion(command="pwd", explanation="cwd.", reads_only=True),
+    )
+
+    def fake_run(command: str, **kwargs: object) -> ExecutionResult:
+        executed.append(command)
+        return ExecutionResult(returncode=0, stdout="", stderr="", combined_output="")
+
+    monkeypatch.setattr(cli, "run_command", fake_run)
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: pytest.fail("raw skips summary"))
+    raw = runner.invoke(cli.app, ["-i", "--raw"], input="where am i\nr\nexit\n")
+    assert raw.exit_code == 0
+    dry = runner.invoke(cli.app, ["-i", "--dry-run"], input="where am i\nr\nexit\n")
+    assert dry.exit_code == 0
+    assert executed == ["pwd"]
+    assert "Dry-run: command not executed." in dry.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal")
+def test_bare_cli_over_real_pty_with_stubbed_provider() -> None:
+    import os
+    import pty
+    import select
+    import time
+
+    program = """
+from shell_sensei import cli
+from shell_sensei.models import AppConfig, CommandSuggestion, ExecutionResult
+
+cli.load_config = lambda *a, **kw: AppConfig(model="openai/mock")
+def fake_propose(prompt, ctx, model, *, active_user_task=None):
+    if prompt == "last five commits shorter version pls":
+        return CommandSuggestion(command="git log -5 --oneline", explanation="Five commits.",
+                                 reads_only=True)
+    if prompt == "actually 3":
+        assert active_user_task == ["last five commits shorter version pls"]
+        return CommandSuggestion(command="git log -3 --oneline", explanation="Three commits.",
+                                 reads_only=True, revises_previous=True)
+    assert prompt == "where am i" and active_user_task is None
+    return CommandSuggestion(command="pwd", explanation="Current directory.", reads_only=True)
+
+def fake_copy(command):
+    print("MOCK_COPY:" + repr(command), flush=True)
+    return True
+
+def fake_run(command, **kwargs):
+    print("MOCK_RUN:" + repr(command), flush=True)
+    return ExecutionResult(returncode=0, stdout="/tmp", stderr="", combined_output="/tmp")
+
+cli.propose_command = fake_propose
+cli.copy_command = fake_copy
+cli.run_command = fake_run
+cli.summarize_output = lambda *a, **kw: "MOCK_SUMMARY"
+cli.main()
+"""
+    master, slave = pty.openpty()
+    with subprocess.Popen(
+        [sys.executable, "-c", program], stdin=slave, stdout=slave, stderr=slave
+    ) as process:
+        os.close(slave)
+
+        def until_prompt() -> str:
+            buf = b""
+            deadline = time.monotonic() + 10
+            while b"sensei> " not in buf:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([master], [], [], left)[0]:
+                    pytest.fail(f"Timed out waiting for the actual CLI prompt: {buf!r}")
+                buf += os.read(master, 4096)
+            return buf.decode("utf-8", errors="replace")
+
+        try:
+            assert "Interactive mode:" in until_prompt()
+            os.write(master, b"last five commits shorter version pls\n")
+            first = until_prompt()
+            assert "\ngit log -5 --oneline\r\n" in first
+            assert "MOCK_RUN:" not in first and "MOCK_COPY:" not in first
+            os.write(master, b"actually 3\n")
+            second = until_prompt()
+            assert "\ngit log -3 --oneline\r\n" in second
+            assert "MOCK_RUN:" not in second and "MOCK_COPY:" not in second
+            os.write(master, b"c\n")
+            copied = until_prompt()
+            assert "MOCK_COPY:'git log -3 --oneline'" in copied
+            assert "MOCK_RUN:" not in copied and "MOCK_SUMMARY" not in copied
+            os.write(master, b"where am i\n")
+            proposed = until_prompt()
+            assert "\npwd\r\n" in proposed and "MOCK_RUN:" not in proposed
+            os.write(master, b"r\n")
+            executed = until_prompt()
+            assert executed.count("MOCK_RUN:'pwd'") == 1
+            assert "MOCK_SUMMARY" in executed
+            os.write(master, b"exit\n")
+            assert process.wait(timeout=10) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+            os.close(master)

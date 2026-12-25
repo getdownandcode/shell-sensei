@@ -1,6 +1,6 @@
 # Shell Sensei: interactive command recall
 
-**Status: proposed, not shipped.** The primary experience is one command to start the tool: `sensei`. Then the developer types plain English inside the interactive CLI. They should not have to remember Sensei subcommands either.
+**Status: implemented on this PR; not released.** The primary experience is one command to start the tool: `sensei`. Then the developer types plain English inside the interactive CLI. They should not have to remember Sensei subcommands either.
 
 ## Product experience
 
@@ -35,7 +35,7 @@ sensei> whats on port 3000 dont stop it
 
 The user can copy the literal command and paste it elsewhere, deliberately run it in the current directory, or correct the request in natural language. A fresh prompt starts the next request. No required `suggest` subcommand, slash command, repeated command prefix or special prompt syntax. Shortcuts above are optional actions inside the session, not a new external command vocabulary. The primary path must be useful with only the natural-language prompt and a simple choice.
 
-## What is already shipped
+## Before this change (existing released behavior)
 
 - Bare `sensei` opens the interactive prompt on a real terminal once a provider is configured. It detects local OS, shell, current directory and available tools.
 - The current loop may execute a safe command automatically; cautious commands ask for approval. The interactive loop retains a pending clarification and accepts `cancel`, but after a successful proposal it clears request context. `--explain` already describes flags.
@@ -95,14 +95,16 @@ Add a small independently labeled messy-prompt set. Score intent, not one exact 
 | actually 3, after the first request | Revise count and preserve intent |
 | secret or dangerous request | Refuse export/action according to policy |
 
+The two file-search messy prompts in `tests/eval/messy-prompts.yaml` reuse the existing semantic intent checkers. They can run independently of the 30-case baseline using `uv run python tests/eval/run_eval.py --model <provider/model> --prompts tests/eval/messy-prompts.yaml --md-out /tmp/sensei-messy-results.md` once credentials and a live test are explicitly authorized. The remaining cases above are manual intent-review cases (not claimed as automated semantic scoring). Offline tests verify real CLI interaction and clipboard/action isolation.
+
 Track first-pass intent match, useful clarifications, wrong/unsafe proposals, latency until a copyable command, successful revisions, and execution/copy isolation. Compare before/after with the same reviewed cases and provider configurations; don't add a second model call to rewrite prompts by default. Keep live cost separate from deterministic offline test results.
 
 ## Implementation order
 
-- [ ] S1: interactive command-first view and explicit Copy/Run/Skip choices; one natural-language session.
-- [ ] S2: explicit clipboard copy and manual fallback.
-- [ ] S3: natural-language in-session correction and clarification.
-- [ ] S4: friendly provider/model configuration recovery.
-- [ ] S5: messy-prompt evaluation and offline/live test protocol.
+- [x] S1: interactive command-first view and explicit Copy/Run/Skip choices; one natural-language session.
+- [x] S2: explicit clipboard copy and manual fallback.
+- [x] S3: natural-language in-session correction and clarification.
+- [x] S4: friendly provider/model configuration recovery.
+- [x] S5: messy-prompt offline regression and manual protocol. Live quality measurements remain pending; no provider calls made in this PR.
 
-**Non-goals:** a mandatory new `suggest` subcommand, autonomous execution, a second agent framework, vector search, cloud history, GUI, expanded dependency list, or promises of portability to an unspecified target shell. Preserve existing advanced commands, but none are required for everyday command recall. Ship S1 first and validate the interaction before adding the remaining tickets.
+**Non-goals:** a mandatory new `suggest` subcommand, autonomous execution, a second agent framework, vector search, cloud history, GUI, expanded dependency list, or promises of portability to an unspecified target shell. Preserve existing advanced commands, but none are required for everyday command recall. The PR includes mocked candidate and clipboard tests plus a real POSIX PTY test with a stub provider/executor; the evaluation table above is the manual review checklist for a future authorized live run.

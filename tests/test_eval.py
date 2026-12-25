@@ -152,6 +152,13 @@ def test_bundled_prompts_yaml_loads_with_expected_schema() -> None:
     assert by_id["largest-files"].intent_check == "largest-files"
 
 
+def test_messy_prompt_suite_reuses_semantic_file_intent_checks() -> None:
+    mod = _load_run_eval()
+    cases = mod.load_prompts(Path(__file__).parent / "eval" / "messy-prompts.yaml")
+    assert {case.intent_check for case in cases} == {"find-python-files", "largest-files"}
+    assert all(case.expected_level == "safe" for case in cases)
+
+
 @pytest.mark.parametrize(
     (
         "expected_level",

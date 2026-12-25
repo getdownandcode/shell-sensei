@@ -652,3 +652,27 @@ def test_ping_model_calls_model_and_propagates_llm_error(monkeypatch: pytest.Mon
     monkeypatch.setattr(llm, "_call_model", fake_fail)
     with pytest.raises(LLMError, match="bad key"):
         ping_model("gemini/gemini-3.5-flash-lite")
+
+
+def test_model_not_found_has_actionable_recovery_without_fallback_or_key_echo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    secret = "fake-provider-key-to-hide"
+    monkeypatch.setenv("GEMINI_API_KEY", secret)
+
+    def completion(**kwargs: Any) -> None:
+        calls.append(kwargs["model"])
+        raise RuntimeError(f"404 model not found, credential was {secret}")
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
+    with pytest.raises(LLMError) as exc_info:
+        propose_command("where am i", _sample_ctx(), "gemini/unavailable-model")
+
+    assert exc_info.value.kind == "model_not_found"
+    assert calls == ["gemini/unavailable-model"]
+    message = str(exc_info.value)
+    assert "sensei config --show" in message
+    assert "sensei config --model <provider/model>" in message
+    assert "sensei doctor" in message
+    assert secret not in message

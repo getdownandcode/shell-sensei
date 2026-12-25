@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -12,6 +13,7 @@ from pydantic import ValidationError
 from typer.core import TyperCommand, TyperGroup
 
 from shell_sensei import __version__
+from shell_sensei.clipboard import copy_command
 from shell_sensei.config import (
     AUTO_DETECT_ENV_VARS,
     ConfigError,
@@ -28,10 +30,11 @@ from shell_sensei.doctor import (
     run_doctor,
 )
 from shell_sensei.executor import run_command
-from shell_sensei.llm import LLMError, propose_command, summarize_output
+from shell_sensei.llm import LLMError, contains_secret, propose_command, summarize_output
 from shell_sensei.models import (
     AppConfig,
     ClarificationContext,
+    CommandSuggestion,
     Context,
     ExecutionResult,
     Verdict,
@@ -47,6 +50,7 @@ from shell_sensei.recipes import (
 )
 from shell_sensei.safety import classify
 from shell_sensei.ui import (
+    confirm_copy,
     confirm_execution,
     confirm_recipe_save,
     format_recipe_value,
@@ -271,18 +275,27 @@ def _process_prompt(
         typer.echo("Cancelled; command not executed.")
         return 3, None
 
+    return _execute_reviewed(
+        command, env_ctx, verdict, _format_user_request(prompt, pending), model, raw=raw
+    ), None
+
+
+def _execute_reviewed(
+    command: str, env_ctx: Context, verdict: Verdict, user_request: str, model: str, *, raw: bool
+) -> int:
+    """Execute a locally reviewed command and summarize only eligible output."""
     result = run_command(command, shell=env_ctx.shell, cwd=env_ctx.cwd, stream=True)
     if result.interrupted:
         print_error(_format_execution_failure(result))
-        return 3, None
+        return 3
 
     if result.timed_out:
         print_error(_format_execution_failure(result))
-        return 4, None
+        return 4
 
     if not (raw or verdict.touches_sensitive_data):
         try:
-            summary = summarize_output(_format_user_request(prompt, pending), result, model)
+            summary = summarize_output(user_request, result, model)
         except LLMError as exc:
             print_error(f"Could not summarize output: {exc}")
         else:
@@ -293,9 +306,9 @@ def _process_prompt(
 
     if result.returncode != 0:
         print_error(_format_execution_failure(result))
-        return 4, None
+        return 4
 
-    return 0, None
+    return 0
 
 
 def _run_prompt_workflow(
@@ -320,6 +333,142 @@ def _run_prompt_workflow(
     raise typer.Exit(code=code)
 
 
+@dataclass
+class _Candidate:
+    suggestion: CommandSuggestion
+    context: Context
+    user_task: list[str]
+
+
+def _interactive_verdict(suggestion: CommandSuggestion, ctx: Context) -> Verdict | None:
+    """Fail closed before displaying or exporting an untrusted candidate."""
+    command = suggestion.command or ""
+    if not command.strip() or not command.isprintable():
+        print_error("Invalid candidate: expected a printable single-line command.")
+        return None
+    verdict = _escalate_if_mutating(classify(command, ctx), suggestion.reads_only)
+    if verdict.level == "blocked":
+        print_error("Safety: blocked. Command withheld; nothing copied or run.")
+        return None
+    if verdict.touches_sensitive_data or contains_secret(command):
+        print_error("Sensitive or credential-bearing command withheld; nothing copied or run.")
+        return None
+    return verdict
+
+
+def _interactive_text_ok(text: str) -> bool:
+    """Do not print model-authored control characters or detectable credentials."""
+    return bool(text) and text.isprintable() and not contains_secret(text)
+
+
+def _interactive_proposal(
+    line: str,
+    model: str,
+    *,
+    pending: ClarificationContext | None,
+    active: _Candidate | None,
+    explain: bool,
+    dry_run: bool,
+) -> tuple[_Candidate | None, ClarificationContext | None]:
+    """Generate a fresh proposal; the previous candidate is never an action fallback."""
+    ctx = detect_context()
+    if contains_secret(line):
+        print_error("Request contains possible credentials. Remove them and try again.")
+        return None, None
+    try:
+        if pending is not None:
+            suggestion = propose_command(line, ctx, model, prior_clarification=pending)
+        elif active is not None:
+            suggestion = propose_command(line, ctx, model, active_user_task=active.user_task)
+        else:
+            suggestion = propose_command(line, ctx, model)
+    except LLMError as exc:
+        message = str(exc)
+        print_error(message if _interactive_text_ok(message) else "Model request failed.")
+        _maybe_echo_key_hint(model, ctx.shell)
+        return None, None
+
+    user_task = [line]
+    if active is not None:
+        if suggestion.revises_previous is True:
+            user_task = [*active.user_task, line]
+        elif suggestion.revises_previous is not False:
+            print_clarification("Is that a correction or a new task? Please restate the full task.")
+            return None, None
+    elif pending is not None:
+        user_task = [pending.original_request, *pending.answers, line]
+
+    if suggestion.command is None or not suggestion.command.strip():
+        question = suggestion.clarification or suggestion.explanation
+        if not _interactive_text_ok(question):
+            print_error("Model response withheld; please restate your request.")
+            return None, None
+        print_clarification(question)
+        if classify_no_command(suggestion) == "clarification":
+            return None, ClarificationContext(
+                original_request=user_task[0], answers=user_task[1:], question=question
+            )
+        return None, None
+
+    if suggestion.clarification:
+        print_error("Conflicting proposal and clarification. Please restate your request.")
+        return None, None
+    verdict = _interactive_verdict(suggestion, ctx)
+    if verdict is None:
+        return None, None
+
+    # Keep only literal, reviewed command text, never execute model prose.
+    suggestion = suggestion.model_copy(
+        update={
+            "command": (suggestion.command or "").strip(),
+            "explanation": (
+                suggestion.explanation
+                if _interactive_text_ok(suggestion.explanation)
+                else "Review the command before using it."
+            ),
+            "flag_breakdown": [
+                text for text in (suggestion.flag_breakdown or []) if _interactive_text_ok(text)
+            ],
+        }
+    )
+    print_command_plan(suggestion, verdict, show_explain=explain, standalone=True)
+    if dry_run:
+        typer.echo("Dry-run: command not executed. Copy [c] / Skip [s] / Or type a correction")
+    else:
+        typer.echo("Copy [c] / Run [r] / Skip [s] / Or type a correction")
+    return _Candidate(suggestion=suggestion, context=ctx, user_task=user_task), None
+
+
+def _act_on_candidate(
+    action: str, candidate: _Candidate, model: str, *, dry_run: bool, raw: bool
+) -> None:
+    """Consume an explicit action, recheck the exact displayed candidate, and never retry it."""
+    if action == "run" and dry_run:
+        typer.echo("Dry-run: command not executed.")
+        return
+    ctx = detect_context()
+    if ctx != candidate.context:
+        print_error("Shell context changed. Please request the command again.")
+        return
+    verdict = _interactive_verdict(candidate.suggestion, ctx)
+    if verdict is None:
+        return
+    command = candidate.suggestion.command or ""
+    if verdict.level == "caution":
+        approval = confirm_copy if action == "copy" else confirm_execution
+        if not approval(command):
+            typer.echo("Cancelled; command not copied or executed.")
+            return
+    if action == "copy":
+        if copy_command(command):
+            typer.echo("Copied to clipboard.")
+        else:
+            typer.echo("Clipboard unavailable. Copy the reviewed command manually:")
+            typer.echo(command, color=False)
+        return
+    _execute_reviewed(command, ctx, verdict, " | ".join(candidate.user_task), model, raw=raw)
+
+
 def _run_interactive_workflow(
     *,
     dry_run: bool,
@@ -328,14 +477,11 @@ def _run_interactive_workflow(
     explain: bool,
     model: str | None,
 ) -> None:
-    """Run an interactive prompt loop sharing session options across requests.
-
-    ``--yes`` is deliberately not carried across requests: it approves one
-    request only, so every caution command in the loop asks again. Only a
-    single pending clarifying question is held in memory for the next reply.
-    """
+    """Review, refine, copy or run one active task without automatic execution."""
     resolved_model = _start_session(model)
-    typer.echo("Interactive mode: type 'exit' or 'quit' (or press Ctrl-D/Ctrl-C) to leave.")
+    ctx = detect_context()
+    typer.echo(f"Interactive mode: {ctx.os} / {ctx.shell}")
+    typer.echo("Describe what you need. Nothing runs until you choose Run. Type 'exit' to leave.")
     if yes:
         typer.echo(
             "Note: --yes applies only to a single one-shot request; here each "
@@ -343,6 +489,8 @@ def _run_interactive_workflow(
         )
 
     pending: ClarificationContext | None = None
+    active: _Candidate | None = None
+    actions = {"c": "copy", "copy": "copy", "r": "run", "run": "run"}
     while True:
         try:
             raw_line = input("sensei> ")
@@ -353,21 +501,32 @@ def _run_interactive_workflow(
         line = raw_line.strip()
         if not line:
             continue
-        if line.lower() in ("exit", "quit"):
+        choice = line.lower()
+        if choice in ("exit", "quit"):
             break
-        if pending is not None and line.lower() == "cancel":
+        if choice == "cancel" or (pending is None and choice in ("skip", "s")):
+            if pending is not None:
+                typer.echo("Pending clarification cancelled.")
+            else:
+                typer.echo("Skipped; no command copied or run.")
             pending = None
-            typer.echo("Pending clarification cancelled.")
+            active = None
+            continue
+        if pending is None and choice in actions:
+            if active is None:
+                typer.echo("No command to copy or run. Describe what you need first.")
+            else:
+                _act_on_candidate(actions[choice], active, resolved_model, dry_run=dry_run, raw=raw)
+                active = None
             continue
 
-        _code, pending = _process_prompt(
+        active, pending = _interactive_proposal(
             line,
-            model=resolved_model,
-            dry_run=dry_run,
-            yes=False,
-            raw=raw,
-            explain=explain,
+            resolved_model,
             pending=pending,
+            active=active,
+            explain=explain,
+            dry_run=dry_run,
         )
         if pending is not None:
             typer.echo("Reply to answer, or type 'cancel' to clear it.")
@@ -407,7 +566,7 @@ def main_callback(
         False,
         "--yes",
         "-y",
-        help="Skip confirmation for caution commands (blocked commands still refuse).",
+        help="Skip one-shot caution confirmation (interactive actions still ask).",
     ),
     raw: bool = typer.Option(
         False,
@@ -431,7 +590,7 @@ def main_callback(
         False,
         "--interactive",
         "-i",
-        help="Start an interactive prompt loop (banner once, exit/quit to leave).",
+        help="Start an interactive command review session (copy, run, skip, or refine).",
     ),
     version: bool = typer.Option(
         False,

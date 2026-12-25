@@ -90,12 +90,18 @@ def print_command_plan(
     verdict: Verdict,
     show_explain: bool = False,
     console: Console | None = None,
+    *,
+    standalone: bool = False,
 ) -> None:
     """Display the proposed command, explanation, safety verdict, and optional flag breakdown."""
     target = console or _default_console
     safety_style = _SAFETY_STYLES.get(verdict.level, "bold white")
 
-    _print_field(target, "command", suggestion.command or "", "bold cyan")
+    if standalone:
+        # Already checked as printable; write literally, not through wrapping/markup.
+        print(suggestion.command or "", file=target.file, flush=True)
+    else:
+        _print_field(target, "command", suggestion.command or "", "bold cyan")
     _print_field(target, "why", suggestion.explanation, "bold cyan")
     _print_field(target, "safety", verdict.level, "bold cyan", value_style=safety_style)
 
@@ -167,6 +173,11 @@ def _confirm(prompt: str) -> bool:
 def confirm_recipe_save(target: Path) -> bool:
     """Require explicit confirmation for every recipe save, returning False on EOF/interrupt."""
     return _confirm(f"  Save recipe to {format_recipe_value(str(target))}? [y/N]: ")
+
+
+def confirm_copy(command: str) -> bool:
+    """Require explicit confirmation before exporting a cautious command."""
+    return _confirm(f"  Copy cautious command `{command}`? [y/N]: ")
 
 
 def confirm_execution(command: str) -> bool:
