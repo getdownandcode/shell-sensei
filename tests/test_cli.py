@@ -2164,7 +2164,7 @@ def test_recipes_save_previews_exact_values_and_writes_only_after_confirmation(
     assert denied.exit_code == 3
     assert str(recipe_file) in denied.output
     assert name in denied.output
-    assert command in denied.output
+    assert repr(command) in denied.output
     assert "Cancelled" in denied.output
     assert not recipe_file.exists()
 
@@ -2309,7 +2309,7 @@ def test_recipes_save_escapes_invisible_command_in_preview(
     )
 
     assert result.exit_code == 3
-    assert "echo hi\\t\\x01" in result.output
+    assert repr(command) in result.output
     assert "\x01" not in result.output
     assert command not in result.output
     assert not recipe_file.exists()

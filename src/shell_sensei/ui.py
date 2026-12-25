@@ -128,43 +128,10 @@ def print_error(message: str, console: Console | None = None) -> None:
 
 
 def format_recipe_value(value: str) -> str:
-    """Escape nonprintable or edge-whitespace text for review while keeping normal text exact."""
-    if not value:
-        return value
-    start = 0
-    while start < len(value) and value[start].isspace():
-        start += 1
-    end = len(value)
-    while end > start and value[end - 1].isspace():
-        end -= 1
-    needs_escape = start > 0 or end < len(value) or any(not ch.isprintable() for ch in value)
-    if not needs_escape:
-        return value
-
-    simple = {
-        "\\": "\\\\",
-        "\n": "\\n",
-        "\r": "\\r",
-        "\t": "\\t",
-        "\b": "\\b",
-        "\f": "\\f",
-        "\v": "\\v",
-    }
-    parts: list[str] = []
-    for index, ch in enumerate(value):
-        code = ord(ch)
-        if ch in simple:
-            parts.append(simple[ch])
-        elif index < start or index >= end or not ch.isprintable():
-            if code <= 0xFF:
-                parts.append(f"\\x{code:02x}")
-            elif code <= 0xFFFF:
-                parts.append(f"\\u{code:04x}")
-            else:
-                parts.append(f"\\U{code:08x}")
-        else:
-            parts.append(ch)
-    return "".join(parts)
+    """Keep ordinary printable text exact; use repr for nonprintable or edge-whitespace text."""
+    if value != value.strip() or any(not ch.isprintable() for ch in value):
+        return repr(value)
+    return value
 
 
 def print_recipe_preview(
@@ -183,24 +150,25 @@ def print_recipe_preview(
     if target is not None:
         _print_field(output, "target", format_recipe_value(str(target)), "bold cyan")
     _print_field(output, "recipe", format_recipe_value(name), "bold cyan")
-    _print_field(output, "command", format_recipe_value(command), "bold cyan")
+    _print_field(output, "command", repr(command), "bold cyan")
     _print_field(output, "safety", verdict.level, "bold cyan", value_style=safety_style)
     _print_field(output, "reason", format_recipe_value(reasons), "bold cyan", value_style="dim")
 
 
-def confirm_recipe_save(target: Path) -> bool:
-    """Require explicit confirmation for every recipe save, returning False on EOF/interrupt."""
+def _confirm(prompt: str) -> bool:
+    """Ask one yes/no question, treating EOF/interrupt and non-yes answers as decline."""
     try:
-        answer = input(f"  Save recipe to {format_recipe_value(str(target))}? [y/N]: ")
+        answer = input(prompt)
     except (EOFError, KeyboardInterrupt):
         return False
     return answer.strip().lower() in ("y", "yes")
+
+
+def confirm_recipe_save(target: Path) -> bool:
+    """Require explicit confirmation for every recipe save, returning False on EOF/interrupt."""
+    return _confirm(f"  Save recipe to {format_recipe_value(str(target))}? [y/N]: ")
 
 
 def confirm_execution(command: str) -> bool:
     """Prompt the user for explicit confirmation before running a CAUTION command."""
-    try:
-        answer = input(f"  Run cautious command `{command}`? [y/N]: ")
-    except (EOFError, KeyboardInterrupt):
-        return False
-    return answer.strip().lower() in ("y", "yes")
+    return _confirm(f"  Run cautious command `{command}`? [y/N]: ")

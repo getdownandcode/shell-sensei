@@ -24,12 +24,8 @@ class RecipeError(ValueError):
     """Raised when a recipe file or recipe entry cannot be read or validated."""
 
 
-class RecipeSaveRefused(RecipeError):
-    """Raised when save policy refuses a recipe command for safety."""
-
-    def __init__(self, message: str, *, exit_code: int = 1) -> None:
-        super().__init__(message)
-        self.exit_code = exit_code
+class RecipeSaveBlocked(RecipeError):
+    """Raised when save policy refuses a blocked recipe command."""
 
 
 @dataclass(frozen=True)
@@ -211,6 +207,17 @@ def _build_candidate(
     return candidate
 
 
+def _prepare_update(path: Path, name: str, command: str) -> tuple[str, int | None]:
+    """Read the target, reject duplicate names, and build a validated candidate."""
+    existing_text, existing, mode = _read_existing_recipes(path)
+    if name in existing:
+        raise RecipeError(
+            f"Duplicate recipe name: a recipe with that name already exists in '{path}'."
+        )
+    candidate = _build_candidate(existing_text, existing, name, command, path)
+    return candidate, mode
+
+
 def _validate_save_inputs(name: str, command: str, ctx: Context) -> Verdict:
     """Validate literal inputs and apply credential and safety policy before display."""
     if not _is_valid_recipe_name(name) or not _is_utf8_text(name):
@@ -225,27 +232,16 @@ def _validate_save_inputs(name: str, command: str, ctx: Context) -> Verdict:
         )
     verdict = classify(command, ctx)
     if verdict.level == "blocked":
-        raise RecipeSaveRefused(
-            "Refusing to save a blocked recipe command.",
-            exit_code=2,
-        )
+        raise RecipeSaveBlocked("Refusing to save a blocked recipe command.")
     if verdict.touches_sensitive_data:
-        raise RecipeSaveRefused(
-            "Refusing to save a recipe command that may touch sensitive data.",
-            exit_code=1,
-        )
+        raise RecipeError("Refusing to save a recipe command that may touch sensitive data.")
     return verdict
 
 
 def preview_recipe_save(name: str, command: str, path: Path, ctx: Context) -> RecipeSavePreview:
     """Validate a recipe save and target file without modifying anything."""
     verdict = _validate_save_inputs(name, command, ctx)
-    existing_text, existing, _mode = _read_existing_recipes(path)
-    if name in existing:
-        raise RecipeError(
-            f"Duplicate recipe name: a recipe with that name already exists in '{path}'."
-        )
-    _build_candidate(existing_text, existing, name, command, path)
+    _prepare_update(path, name, command)
     return RecipeSavePreview(name=name, command=command, path=path, verdict=verdict)
 
 
@@ -317,11 +313,6 @@ def save_recipe(preview: RecipeSavePreview) -> Path:
         ) from exc
 
     with _exclusive_lock(target):
-        existing_text, existing, mode = _read_existing_recipes(target)
-        if preview.name in existing:
-            raise RecipeError(
-                f"Duplicate recipe name: a recipe with that name already exists in '{target}'."
-            )
-        content = _build_candidate(existing_text, existing, preview.name, preview.command, target)
+        content, mode = _prepare_update(target, preview.name, preview.command)
         _atomic_write(target, content, mode)
     return target

@@ -183,16 +183,17 @@ def test_print_command_plan_preserves_exact_layout_and_alignment() -> None:
 def test_format_recipe_value_preserves_normal_printable_text() -> None:
     assert format_recipe_value("git status -s") == "git status -s"
     assert format_recipe_value("/tmp/recipes.toml") == "/tmp/recipes.toml"
+    assert format_recipe_value(r"C:\Users\dev\recipes.toml") == r"C:\Users\dev\recipes.toml"
     assert format_recipe_value('echo "café" \\ ok') == 'echo "café" \\ ok'
 
 
-def test_format_recipe_value_escapes_nonprintable_and_edge_whitespace() -> None:
-    assert format_recipe_value("  echo\thi\x1b[31m\n") == "\\x20\\x20echo\\thi\\x1b[31m\\n"
-    assert format_recipe_value("hi ") == "hi\\x20"
-    assert format_recipe_value("a\\b\x1b") == "a\\\\b\\x1b"
+def test_format_recipe_value_uses_repr_for_nonprintable_and_edge_whitespace() -> None:
+    assert format_recipe_value("  echo\thi\x1b[31m\n") == repr("  echo\thi\x1b[31m\n")
+    assert format_recipe_value("hi ") == repr("hi ")
+    assert format_recipe_value("a\\b\x1b") == repr("a\\b\x1b")
 
 
-def test_print_recipe_preview_escapes_fields_and_optional_target() -> None:
+def test_print_recipe_preview_uses_repr_for_command_and_optional_target() -> None:
     buf = io.StringIO()
     console = Console(file=buf, force_terminal=False, color_system=None, width=120)
     verdict = Verdict(level="caution", reasons=["Touches sensitive path"])
@@ -200,13 +201,27 @@ def test_print_recipe_preview_escapes_fields_and_optional_target() -> None:
     print_recipe_preview("recipe", "echo hi\t\x1b[31m", verdict, console, target=" lead.toml ")
 
     output = buf.getvalue()
-    assert "echo hi\\t\\x1b[31m" in output
-    assert "\\x20lead.toml\\x20" in output
+    assert repr("echo hi\t\x1b[31m") in output
+    assert repr(" lead.toml ") in output
     assert "Touches sensitive path" in output
     assert "\x1b" not in output
 
 
-def test_confirm_recipe_save_escapes_target_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_print_recipe_preview_distinguishes_literal_backslash_from_tab() -> None:
+    verdict = Verdict(level="caution", reasons=["Check command"])
+    outputs: list[str] = []
+    for command in (r"echo \t", "echo \t"):
+        buf = io.StringIO()
+        console = Console(file=buf, force_terminal=False, color_system=None, width=120)
+        print_recipe_preview("recipe", command, verdict, console)
+        outputs.append(buf.getvalue())
+
+    assert repr(r"echo \t") in outputs[0]
+    assert repr("echo \t") in outputs[1]
+    assert outputs[0] != outputs[1]
+
+
+def test_confirm_recipe_save_uses_repr_for_target_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     prompts: list[str] = []
 
     def fake_input(prompt: str) -> str:
@@ -216,4 +231,4 @@ def test_confirm_recipe_save_escapes_target_prompt(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr("builtins.input", fake_input)
 
     assert confirm_recipe_save(Path(" lead.toml ")) is False
-    assert "\\x20lead.toml\\x20" in prompts[0]
+    assert repr(" lead.toml ") in prompts[0]

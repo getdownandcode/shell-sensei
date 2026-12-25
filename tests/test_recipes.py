@@ -14,8 +14,8 @@ from shell_sensei.models import Context
 from shell_sensei.recipes import (
     RecipeError,
     RecipePreview,
+    RecipeSaveBlocked,
     RecipeSavePreview,
-    RecipeSaveRefused,
     load_recipes,
     preview_recipe,
     preview_recipe_save,
@@ -314,16 +314,14 @@ def test_preview_recipe_save_classifies_with_detected_shell_and_refuses_safety_c
     ctx = _ctx(shell="zsh")
     target = tmp_path / "recipes.toml"
 
-    with pytest.raises(RecipeSaveRefused) as blocked:
+    with pytest.raises(RecipeSaveBlocked) as blocked:
         preview_recipe_save("wipe", "rm -rf /", target, ctx)
-    assert blocked.value.exit_code == 2
     assert seen_contexts[-1] == ctx
     assert "wipe" not in str(blocked.value)
     assert "rm -rf /" not in str(blocked.value)
 
-    with pytest.raises(RecipeSaveRefused) as sensitive:
+    with pytest.raises(RecipeError) as sensitive:
         preview_recipe_save("creds", "cat ~/.aws/credentials", target, ctx)
-    assert sensitive.value.exit_code == 1
     assert seen_contexts[-1] == ctx
     assert "creds" not in str(sensitive.value)
     assert "credentials" not in str(sensitive.value)
@@ -536,7 +534,8 @@ def test_concurrent_same_name_saves_allow_only_one_entry(tmp_path: Path) -> None
     def attempt(preview: RecipeSavePreview) -> str:
         try:
             save_recipe(preview)
-        except RecipeError:
+        except RecipeError as exc:
+            assert "Duplicate recipe name" in str(exc)
             return "duplicate"
         return "saved"
 

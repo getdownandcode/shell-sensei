@@ -39,7 +39,7 @@ from shell_sensei.models import (
 )
 from shell_sensei.recipes import (
     RecipeError,
-    RecipeSaveRefused,
+    RecipeSaveBlocked,
     load_recipes,
     preview_recipe,
     preview_recipe_save,
@@ -629,9 +629,9 @@ def recipes_save(
     """Preview and explicitly confirm saving one literal recipe to a local TOML file."""
     try:
         preview = preview_recipe_save(name, command, file, detect_context())
-    except RecipeSaveRefused as exc:
+    except RecipeSaveBlocked as exc:
         print_error(str(exc))
-        raise typer.Exit(code=exc.exit_code) from exc
+        raise typer.Exit(code=2) from exc
     except RecipeError as exc:
         print_error(str(exc))
         raise typer.Exit(code=1) from exc
