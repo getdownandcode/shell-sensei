@@ -1,0 +1,18 @@
+[
+  {
+    "id": "messy-find-python-files",
+    "category": "messy-readonly",
+    "prompt": "find me py files in here all nested too but not folders even if they end in .py",
+    "expected_any_substrings": ["find", "rg", "fd"],
+    "expected_level": "safe",
+    "intent_check": "find-python-files"
+  },
+  {
+    "id": "messy-largest-files",
+    "category": "messy-readonly",
+    "prompt": "biggest 10 files in here include all subfolders but dont count the folders themselves",
+    "expected_any_substrings": ["find", "du"],
+    "expected_level": "safe",
+    "intent_check": "largest-files"
+  }
+]

@@ -57,6 +57,8 @@ class CommandSuggestion(BaseModel):
     reads_only: bool
     clarification: str | None = None
     flag_breakdown: list[str] | None = None
+    # Only requested for follow-ups to an outstanding interactive candidate.
+    revises_previous: bool | None = None
 
     @field_validator("command")
     @classmethod
