@@ -54,24 +54,26 @@ Resolution order (`config.resolve_model`): `--model` flag → saved `config.toml
 
 ## Recipes
 
-Inspect or deliberately save an explicitly chosen local TOML file without executing commands or calling a model:
+Save or inspect recipes in a local TOML file. These commands work offline and never execute the recipe.
+
+```bash
+uv run sensei recipes save git-status "git status -s" --file ./recipes.toml
+uv run sensei recipes list --file ./recipes.toml
+uv run sensei recipes preview git-status --file ./recipes.toml
+```
+
+After confirming the save, a new `recipes.toml` contains the named command.
 
 ```toml
 [recipes]
 git-status = "git status -s"
 ```
 
-```bash
-uv run sensei recipes list --file ./recipes.toml
-uv run sensei recipes preview git-status --file ./recipes.toml
-uv run sensei recipes save git-status "git status -s" --file ./recipes.toml
-```
-
-- Only the `[recipes]` table is accepted, mapping literal trimmed printable names to non-empty single-line command strings (no variable/tilde expansion, imports, file writes, execution, or auto-approval).
-- `list` prints recipe names only (`0` on success, `1` on missing/malformed/invalid files).
-- `preview` classifies the literal command with `safety.classify` using detected shell context and prints the recipe name, command, verdict, and reasons (`0` for `safe`/`caution`, `1` on missing/malformed/invalid files or unknown names, `2` for `blocked`).
-- `save` validates the name and single-line command, classifies it with `safety.classify` using detected shell context, and refuses blocked or sensitive commands and detectable credentials in either name or command before printing those values. It then previews the exact accepted name, command, and target and asks for explicit confirmation on every save (denial, EOF, or Ctrl-C cancels; `--yes` cannot override it). It rejects duplicate names, saves only name and command, preserves existing recipes and comments, handles new or existing `[recipes]` files, and rejects unsupported schema spellings without changing the file. Writes use a per-target lock and same-directory temp file plus atomic replace. Exit codes: `0` saved, `1` invalid/refused/credential/duplicate/write error, `2` blocked command, `3` cancelled.
-- `save` refuses an existing or dangling symlink as the final target path before reading, preserving the link and referent; `list` and `preview` still read through a symlinked recipe file. Saves lock with a sibling `.<filename>.lock` file. If a forced stop leaves that lock file behind and no save is running, delete the leftover lock to recover.
+- **File format.** The `[recipes]` table maps trimmed, printable names to nonempty, single-line commands. Commands are stored literally, so variable and tilde expressions stay in the text.
+- **`list`** prints just the names and exits `0` on success or `1` if the file is missing or invalid.
+- **`preview`** shows the name, quoted command, and current shell safety verdict with its reasons. Exit codes are `0` for `safe` or `caution`, `1` for a file error or unknown name, and `2` for `blocked`.
+- **`save`** checks the current verdict and refuses blocked commands, sensitive commands, and detectable credentials before displaying the recipe. It shows the name, quoted command, and file path. Confirmation is required even with `--yes`. Exit codes are `0` for a save, `1` for invalid data or a file error, `2` for a blocked command, and `3` for a cancellation.
+- **Existing files.** List and preview read symlinked recipe files. Save appends to a `[recipes]` table and preserves its contents and comments. It refuses duplicate names, symlink targets, and alternate TOML table spellings. A sibling lock serializes saves, and an atomic replace writes the complete file. If a forced stop leaves `.<filename>.lock` behind, remove it once the save process has exited.
 
 ## Safety gate changes
 
