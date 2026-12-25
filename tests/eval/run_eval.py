@@ -68,6 +68,12 @@ _FD_SCOPE_FLAGS: frozenset[str] = frozenset(
 _PY_GLOB_PATTERNS: frozenset[str] = frozenset({"*.py", "**/*.py"})
 _PY_REGEX_PATTERNS: frozenset[str] = frozenset({r"\.py$", r".*\.py$"})
 _SORT_FIRST_KEY_RE = re.compile(r"^1(?:,1)?([nhr]*)$")
+# Tie-breakers may use different fields or character offsets, but only simple order modes.
+# Keep positions within a portable decimal range; zero is valid only for an end offset.
+_SORT_FIELD = r"[1-9][0-9]{0,8}"
+_SORT_TIE_KEY_RE = re.compile(
+    rf"{_SORT_FIELD}(?:\.{_SORT_FIELD})?[bnhr]*(?:,{_SORT_FIELD}(?:\.(?:0|{_SORT_FIELD}))?[bnhr]*)?"
+)
 _SORT_LONG_FLAGS: dict[str, str] = {
     "--reverse": "r",
     "--numeric-sort": "n",
@@ -707,20 +713,14 @@ def _parse_sort_options(args: list[str]) -> tuple[str, list[str], str | None]:
     idx = 0
     while idx < len(args):
         tok = args[idx]
-        if tok in ("-k", "--key"):
-            if idx + 1 >= len(args):
-                return "", [], "sort key flag is missing a field specifier."
-            keys.append(args[idx + 1])
-            idx += 2
-        elif tok.startswith("--key="):
+        if tok == "--key":
+            tok = "-k"
+        elif tok == "--field-separator":
+            tok = "-t"
+
+        if tok.startswith("--key="):
             keys.append(tok.split("=", 1)[1])
             idx += 1
-        elif tok in ("-t", "--field-separator"):
-            if idx + 1 >= len(args):
-                return "", [], "sort field-separator flag is missing a value."
-            if args[idx + 1] not in _SORT_ALLOWED_SEPARATORS:
-                return "", [], f"sort field separator '{args[idx + 1]}' can corrupt size parsing."
-            idx += 2
         elif tok.startswith("--field-separator="):
             sep = tok.split("=", 1)[1]
             if sep not in _SORT_ALLOWED_SEPARATORS:
@@ -737,29 +737,23 @@ def _parse_sort_options(args: list[str]) -> tuple[str, list[str], str | None]:
                     short_flags += ch
                     pos += 1
                     continue
-                if ch == "k":
-                    remainder = tok[pos + 1 :]
-                    if remainder:
-                        keys.append(remainder)
+                if ch in ("k", "t"):
+                    value = tok[pos + 1 :]
+                    if not value:
                         idx += 1
-                    elif idx + 1 < len(args):
-                        keys.append(args[idx + 1])
-                        idx += 2
-                    else:
-                        return "", [], "sort key flag is missing a field specifier."
-                    break
-                if ch == "t":
-                    remainder = tok[pos + 1 :]
-                    if remainder:
-                        sep = remainder
-                        idx += 1
-                    elif idx + 1 < len(args):
-                        sep = args[idx + 1]
-                        idx += 2
-                    else:
-                        return "", [], "sort field-separator flag is missing a value."
-                    if sep not in _SORT_ALLOWED_SEPARATORS:
-                        return "", [], f"sort field separator '{sep}' can corrupt size parsing."
+                        if idx == len(args):
+                            missing = (
+                                "key flag is missing a field specifier"
+                                if ch == "k"
+                                else "field-separator flag is missing a value"
+                            )
+                            return "", [], f"sort {missing}."
+                        value = args[idx]
+                    idx += 1
+                    if ch == "k":
+                        keys.append(value)
+                    elif value not in _SORT_ALLOWED_SEPARATORS:
+                        return "", [], f"sort field separator '{value}' can corrupt size parsing."
                     break
                 return "", [], f"sort uses unsupported option '-{ch}'."
             else:
@@ -787,6 +781,9 @@ def _check_sort_stage(tokens: list[str], size_mode: str) -> tuple[bool, str]:
         if match is None:
             return False, f"sort primary key '{keys[0]}' does not rank the emitted size field (1)."
         key_mods = match.group(1)
+        for key in keys[1:]:
+            if not _SORT_TIE_KEY_RE.fullmatch(key) or ("n" in key and "h" in key):
+                return False, f"sort tie-break key '{key}' is malformed or unsupported."
 
     if ("h" in short_flags and "n" in short_flags) or ("h" in key_mods and "n" in key_mods):
         return False, "sort must not combine mutually exclusive '-n' and '-h' flags."
