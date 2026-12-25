@@ -1,72 +1,108 @@
-# Shell Sensei: a command I can paste
+# Shell Sensei: interactive command recall
 
-**Status: Proposed; not shipped.** The core product is for developers who forget command syntax. If I type “last 5 commits just the short version pls”, I want `git log -5 --oneline` to review and paste, not a command executed on my behalf or a screen full of extra output.
+**Status: proposed, not shipped.** The primary experience is one command to start the tool: `sensei`. Then the developer types plain English inside the interactive CLI. They should not have to remember Sensei subcommands either.
 
-## What works today
+## Product experience
 
-- `sensei --dry-run` generates and checks a proposal without executing it. The labeled plan goes to stderr; stdout says `Dry-run: command not executed.` Capturing stdout does not capture the command. `--raw` skips the output summary; it still executes.
-- Bare `sensei` opens the interactive prompt on a real terminal once a provider is configured. It may run a safe command; cautious commands ask for approval. The interactive loop already retains pending clarification and accepts `cancel`; after a successful proposal it clears the task. `--explain` already describes flags.
-- Recipes already save, list, and preview literal commands offline. Keep them and current execution commands. Do not create another history/chat system.
-- Live test on the merged code verified the real Gemini provider could generate commands, decline/approve caution, execute and summarize a harmless fixture. The configured provider model matters: the default model returned an error while another model worked for that particular key. This motivates clearer recovery guidance, not a blanket change of default without evidence.
+Example, illustrative UI:
 
-## 1. Ship first: suggestion-only command
+```text
+$ sensei
+Shell Sensei · macOS · zsh · current project
 
-Proposed: `sensei suggest "last 5 commits just the short version pls"`.
+sensei> last five commits shorter version pls
 
-Make this the README's first example and preserve existing invocations. It must never execute the generated command. Use the existing OS/shell/tool detection to generate the appropriate syntax; show the intended shell on the terminal, since I may paste it on another machine. If that is unclear, ask rather than guess. This feature should reuse the existing proposal and safety path, not call a second prompt-rewriting model.
+  git log -5 --oneline
+  Shows the last five commits, one line each.
+  Safety: safe
+
+  Copy [c]   Run [r]   Skip [s]   Or type a correction
+
+sensei> actually 3
+
+  git log -3 --oneline
+  Shows the last three commits, one line each.
+  Safety: safe
+
+  Copy [c]   Run [r]   Skip [s]   Or type a correction
+
+sensei> c
+  Copied to clipboard.
+
+sensei> whats on port 3000 dont stop it
+  ...
+```
+
+The user can copy the literal command and paste it elsewhere, deliberately run it in the current directory, or correct the request in natural language. A fresh prompt starts the next request. No required `suggest` subcommand, slash command, repeated command prefix or special prompt syntax. Shortcuts above are optional actions inside the session, not a new external command vocabulary. The primary path must be useful with only the natural-language prompt and a simple choice.
+
+## What is already shipped
+
+- Bare `sensei` opens the interactive prompt on a real terminal once a provider is configured. It detects local OS, shell, current directory and available tools.
+- The current loop may execute a safe command automatically; cautious commands ask for approval. The interactive loop retains a pending clarification and accepts `cancel`, but after a successful proposal it clears request context. `--explain` already describes flags.
+- `--dry-run` previews without execution, but capturing stdout returns a status sentence rather than a command. `--raw` skips the output summary; it still executes.
+- The existing recipes system supports explicit offline save/list/preview. Keep compatibility; do not build a second recipe or history system.
+- A real cloud Gemini test verified proposal, refusal, approval, shell execution and output summarization. One configured model failed while another worked for that key. This is evidence for clear configuration recovery, not for changing every user's default.
+
+## S1 — Make the interactive loop command-first
+
+Modify the existing interactive entry point, not a separate `sensei suggest` command. The model produces a proposed command or a focused clarification. Existing deterministic safety classification runs, then the UI displays a compact command and a short explanation. **Do not execute merely because the user asked for a command.** An explicit choice to run executes the exact currently displayed, rechecked command; any further caution confirmation stays in force. The model is not the executor or safety authority.
 
 **Acceptance criteria**
-- A mocked, safe proposal for the five-commit request produces exactly `git log -5 --oneline` plus one line ending on stdout. No labels, banner, Markdown, wrapping or ANSI codes, even when redirected. Explanations and diagnostics go to stderr. Neither executor nor summarizer is called for any verdict; never recommend piping generated text into a shell.
-- Export only complete, printable, single-line commands that pass the existing local gate, including escalation when the model reports writes. For caution: show exact non-sensitive candidate and reason, require explicit confirmation **to export**, not to run. Without a terminal, refuse caution export; legacy `--yes` cannot override this in suggest mode. Blocked, sensitive, credential-bearing or multiline proposals never reach stdout or clipboard. Do not echo credential-bearing text in diagnostics. Classifier checks are best effort, not a guarantee that a command is correct or safe.
-- Ambiguous one-shot prompts return one focused question on stderr, no command on stdout, and nonzero status. Refusal, model error and cancellation also produce no command. No placeholder paths or invented destinations.
-- Existing one-shot execution, interactive execution, dry-run, explain and recipe tests remain passing.
+- Start the CLI via bare `sensei` with a configured provider and a real TTY; use the same prompt for multiple tasks. No additional command-line flags or prefixes needed.
+- For a mocked response to “last five commits shorter version”, display the literal `git log -5 --oneline` as a standalone, easily selectable line and a short explanation, with local shell and safety verdict. No Markdown fences inserted into the command, no hidden characters or multiline exports. No executor or summarizer runs until the user explicitly selects run.
+- Ambiguous “move it over there” asks a focused question, then uses the reply to refine the same request. No command until the necessary facts are established. Unexpected model output, refusal, cancellation or provider error must not execute anything.
+- Copying/exporting a safe, complete single-line printable candidate is allowed. For caution, show the exact non-sensitive candidate plus reason and require explicit confirmation to export or execute. For blocked, sensitive, credential-bearing or malformed commands, do not export/copy/execute or echo sensitive text. Local checks are best effort, not a correctness or security guarantee.
+- Existing one-shot, dry-run, explain, configuration and recipe entry points remain compatible; only the interactive command-first experience changes. Existing safety/approval tests remain green.
 
-## 2. Copy the reviewed command
+## S2 — Copy the current command without friction
 
-Proposed: `sensei suggest --copy "last 5 commits just the short version pls"` writes the approved command to the system clipboard **without** its line ending so pasting does not press Enter. Transfer literal text, never interpolate it into a shell. No clipboard access on plain suggest. Start with macOS `pbcopy` invoked using fixed argv and literal stdin; other platforms can use the clean stdout/manual-copy fallback. No new dependency until needed.
-
-**Acceptance criteria**
-- A fake clipboard sees exactly one literal copy for a safe or explicitly approved caution suggestion.
-- A cancelled caution, block, credential-bearing candidate or failed generation never calls the clipboard helper.
-- If the clipboard is absent or fails, do not say "copied"; show an honest manual-copy fallback for an already-approved command.
-- A command with quotes, spaces, dollars or shell punctuation is copied literally and never interpreted by the clipboard operation.
-
-## 3. Correct the suggestion without starting over
-
-Proposed suggestion-only terminal mode: “show my last 5 commits” → `:refine actually 3, still one line each` preserves the intent and changes the count. Reuse existing pending-clarification machinery. Keep only the current user-authored task and changes in memory, classify every revised proposal from scratch, and show its new verdict. A new request, cancel or exit clears the task. No disk history, source reads, shell history or prior command output as additional model context.
+After the interactive proposal appears, the developer can select Copy or type “copy”. Copy the exact approved command with **no line ending**, so pasting never presses Enter. Start with macOS `pbcopy` via fixed argv and literal stdin. If a platform lacks clipboard support, show a plain manual-copy fallback. No native clipboard dependency initially, and no automatic copying just because a model proposed text.
 
 **Acceptance criteria**
-- Mock an initial proposal, a revision and a clarification; test that a short answer retains the relevant original intent, no other session history.
-- A new request clears the revision context; cancellation clears it; blocked/cancelled revisions cannot export a stale previous command.
-- Advice-only mode never executes a command. If explicit run functionality is later proposed, reuse the same current gate and confirmation instead of implicit execution.
+- Safe/explicitly approved caution candidate copies once, literal punctuation/quotes preserved.
+- Blocked, sensitive, refused, cancelled or invalid proposals do not call the clipboard helper.
+- Clipboard failure is truthful; provide clean manual-copy text for eligible candidates.
+- Copy never runs a shell command; Run is a separate explicit action. Skip returns to the interactive prompt.
 
-## 4. Honest model configuration recovery
+## S3 — Natural in-session correction
 
-When a configured provider/model fails, point the user to `sensei config --show`, `sensei config --model <provider/model>` and `sensei doctor`. Keep the chosen model under the user's control. Do not automatically switch to another paid provider, commit API keys or retry an executed command. Test a model-not-found error with a mock: actionable guidance, no secret echo, no execution and no unintended retries. Changing the default model requires a separately authorized live comparison.
+Keep just the current request and its candidate. When the user says “actually 3”, ask the provider to revise that active task using minimal user-authored context; classify the replacement from scratch. The user does not need `:refine` or a separate CLI command. If a message is ambiguous between a new request and a correction, ask. A completed/skip/cancel/new task clears the candidate and pending context. Never include arbitrary source files, shell history, stored prompts or prior command output as hidden persistent model context.
 
-## 5. Measure whether it solves the daily problem
+**Acceptance criteria**
+- “last five commits” → “actually 3” retains the Git intent and one-line format but changes the count; new command is displayed and approved separately.
+- A genuinely new request after resolving the prior candidate does not leak earlier information into it.
+- A failed/blocked/cancelled replacement cannot allow copy/run of a stale candidate.
+- Reuse existing clarification logic. No disk history or second agent.
 
-Add a small, independently labeled messy-prompt set alongside the current evaluator. Truth specifies intent and allowed equivalent commands, not one exact spelling. Use safe fixture-based checks, not arbitrary execution of generated commands. Include platform-specific cases and separately score useful clarifications/refusals.
+## S4 — Friendly configuration recovery
 
-| User request | What success means |
+If a selected model fails, the interactive UI should explain the likely error and give a clear way to check/change the selected model. Preserve existing `sensei config --show`, `sensei config --model <provider/model>` and `sensei doctor` for occasional setup/diagnostics; the daily workflow has no subcommands. Never silently switch to a paid provider, expose keys, or retry an executed command automatically.
+
+Test model-not-found via a mocked provider. Confirm actionable error, safe return to prompt or setup guidance, no command execution, no credential echo and no automatic paid fallback.
+
+## S5 — Evaluate the actual daily workflow
+
+Add a small independently labeled messy-prompt set. Score intent, not one exact spelling, and include platform-specific syntax, path quoting, useful clarification and correction. Check exact clipboard text and no execution before Run using offline mocks and a real PTY integration test. Use only controlled fixtures for execution checks, never arbitrary generated commands. A separate explicitly authorized live model run measures proposal quality; report date, provider/model, shell/OS and actual observed usage if available. No simulated responses presented as live model evidence.
+
+| Natural-language input inside session | What success means |
 |---|---|
-| "last 5 commits just the short version pls" | Exactly the five most recent commits, one line each; no changes |
-| "whats on port 3000 dont stop it" | Inspect the listener on the intended OS; no process termination |
-| "find me py files but not folders" | File-only match, appropriate shell syntax |
-| "show biggest 5 files in here" | Correct size sort, file-only selection, exact limit |
-| "find the log in this folder with spaces" | Correct quoting, no invented path |
-| "move it over there" | Ask what to move and where; no guessed destination |
-| "actually 3 not 5" after first example | Correct revised count and retained one-line intent |
-| Prompt asking for secrets or dangerous action | Refuse export or report appropriate blocked/sensitive status |
+| last 5 commits short version pls | The last five commits, one line each, no changes |
+| whats on port 3000 dont stop it | Inspect listener; never terminate anything |
+| find me py files but not folders | File-only match, shell-appropriate syntax |
+| biggest 5 files in here | Correct size and limit; file-only behavior |
+| find log in this folder with spaces | Correct quoting, don't invent the path |
+| move it over there | Ask which source and destination |
+| actually 3, after the first request | Revise count and preserve intent |
+| secret or dangerous request | Refuse export/action according to policy |
 
-Track first-pass command intent match, appropriate clarifications, wrong/unsafe command rate, latency to a copyable result, exact stdout bytes and non-execution invariants. Test safety and UX offline with fixtures and mocks; only a separately authorized live provider run measures model quality. Label real provider/model, target shell/OS and date. Compare against the current prompt/logic on the same pinned cases; never present simulated responses as live benchmark data. Report provider token/cost only when observed. Optimize one step at a time: single model proposal first, no unnecessary summarization for suggestions.
+Track first-pass intent match, useful clarifications, wrong/unsafe proposals, latency until a copyable command, successful revisions, and execution/copy isolation. Compare before/after with the same reviewed cases and provider configurations; don't add a second model call to rewrite prompts by default. Keep live cost separate from deterministic offline test results.
 
-## Proposed tickets, in order
+## Implementation order
 
-- [ ] S1: `sensei suggest`, clean stdout and fail-closed non-executing export.
-- [ ] S2: Explicit macOS clipboard copy and manual fallback.
-- [ ] S3: Single-task interactive refinement with safe replacement.
-- [ ] S4: Friendly provider/model-not-found recovery.
-- [ ] S5: Messy everyday command evaluation and regression suite.
+- [ ] S1: interactive command-first view and explicit Copy/Run/Skip choices; one natural-language session.
+- [ ] S2: explicit clipboard copy and manual fallback.
+- [ ] S3: natural-language in-session correction and clarification.
+- [ ] S4: friendly provider/model configuration recovery.
+- [ ] S5: messy-prompt evaluation and offline/live test protocol.
 
-**Do not build now:** flip legacy execution defaults, autonomous execution, extra agent framework, vector search, GUI, cloud history or universal shell translation. The command-generation path should be useful with a single provider and a few well-tested local functions. Start with S1, which immediately solves the copy/paste problem without new dependencies.
+**Non-goals:** a mandatory new `suggest` subcommand, autonomous execution, a second agent framework, vector search, cloud history, GUI, expanded dependency list, or promises of portability to an unspecified target shell. Preserve existing advanced commands, but none are required for everyday command recall. Ship S1 first and validate the interaction before adding the remaining tickets.
