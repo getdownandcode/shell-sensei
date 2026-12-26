@@ -59,7 +59,10 @@ from shell_sensei.ui import (
     print_clarification,
     print_command_plan,
     print_error,
+    print_interactive_actions,
+    print_interactive_plan,
     print_recipe_preview,
+    read_interactive_input,
 )
 
 _PROMPT_WORDS = "shell_sensei.prompt_words"
@@ -350,8 +353,14 @@ def _interactive_verdict(suggestion: CommandSuggestion, ctx: Context) -> Verdict
     if verdict.level == "blocked":
         print_error("Safety: blocked. Command withheld; nothing copied or run.")
         return None
-    if verdict.touches_sensitive_data or contains_secret(command):
+    credential_bearing = contains_secret(command)
+    if verdict.touches_sensitive_data or credential_bearing:
         print_error("Sensitive or credential-bearing command withheld; nothing copied or run.")
+        if credential_bearing:
+            typer.echo(
+                "Try asking for a command that reads the credential locally from an "
+                "environment variable. Set its value outside Sensei."
+            )
         return None
     return verdict
 
@@ -431,11 +440,8 @@ def _interactive_proposal(
             ],
         }
     )
-    print_command_plan(suggestion, verdict, show_explain=explain, standalone=True)
-    if dry_run:
-        typer.echo("Dry-run: command not executed. Copy [c] / Skip [s] / Or type a correction")
-    else:
-        typer.echo("Copy [c] / Run [r] / Skip [s] / Or type a correction")
+    print_interactive_plan(suggestion, verdict, show_explain=explain)
+    print_interactive_actions(dry_run=dry_run)
     return _Candidate(suggestion=suggestion, context=ctx, user_task=user_task), None
 
 
@@ -493,7 +499,9 @@ def _run_interactive_workflow(
     actions = {"c": "copy", "copy": "copy", "r": "run", "run": "run"}
     while True:
         try:
-            raw_line = input("sensei> ")
+            raw_line = read_interactive_input(
+                active=active is not None, pending=pending is not None
+            )
         except (EOFError, KeyboardInterrupt):
             typer.echo()
             break

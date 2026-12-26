@@ -33,6 +33,7 @@ dependencies = [
     "pydantic>=2.7.0",
     "platformdirs>=4.2.0",
     "tomli>=2.0.1; python_version < '3.11'",
+    "prompt-toolkit>=3.0.50,<4",
 ]
 
 [project.urls]

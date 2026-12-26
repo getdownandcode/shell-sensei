@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from rich.console import Console
 from rich.text import Text
 
 from shell_sensei import __version__
 from shell_sensei.models import CommandSuggestion, Verdict
+
+if TYPE_CHECKING:
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.input import Input
+    from prompt_toolkit.output import Output
 
 # ANSI Shadow logo matching the SHELL-SENSEI startup banner (6 rows x 92 columns).
 BANNER_LINES: tuple[str, ...] = (
@@ -114,6 +121,177 @@ def print_command_plan(
             _print_bullet(target, item)
 
     target.print()
+
+
+def _input_placeholder(*, active: bool, pending: bool) -> str:
+    if pending:
+        return "Answer the question or type cancel..."
+    if active:
+        return "Choose an action or describe a correction..."
+    return "Describe what you want to do..."
+
+
+def _has_editable_terminal() -> bool:
+    """Keep redirected, dumb and simulated terminals on the regular input path."""
+    return sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+
+
+def read_interactive_input(*, active: bool = False, pending: bool = False) -> str:
+    """Read the actual input inside a compact frame, never a decorative prompt."""
+    if not _has_editable_terminal():
+        return input("sensei> ")
+    # Import lazily so one-shot commands do not pay terminal editor startup costs.
+    return _build_input_app(_input_placeholder(active=active, pending=pending)).run()
+
+
+def _build_input_app(
+    placeholder: str,
+    *,
+    input_stream: Input | None = None,
+    output_stream: Output | None = None,
+) -> Application[str]:
+    """Build an inline editor with a real cursor, placeholder, and mouse focus."""
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.filters import Condition
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.key_binding.key_processor import KeyPressEvent
+    from prompt_toolkit.layout import HSplit, Layout, VSplit, Window
+    from prompt_toolkit.layout.dimension import Dimension
+    from prompt_toolkit.layout.processors import AfterInput, ConditionalProcessor
+    from prompt_toolkit.output import ColorDepth
+    from prompt_toolkit.styles import Style
+    from prompt_toolkit.widgets import Label, TextArea
+
+    field = TextArea(
+        multiline=False,
+        height=1,
+        wrap_lines=False,
+        focus_on_click=True,
+        input_processors=[
+            ConditionalProcessor(
+                AfterInput([("class:placeholder", placeholder)]),
+                filter=Condition(lambda: not field.text),
+            )
+        ],
+    )
+    bindings = KeyBindings()
+
+    @bindings.add("enter")
+    def submit(event: KeyPressEvent) -> None:
+        event.app.exit(result=field.text)
+
+    @bindings.add("c-c")
+    def interrupt(event: KeyPressEvent) -> None:
+        event.app.exit(exception=KeyboardInterrupt())
+
+    @bindings.add("c-d", filter=Condition(lambda: not field.text))
+    def eof(event: KeyPressEvent) -> None:
+        event.app.exit(exception=EOFError())
+
+    unicode_ok = _supports_unicode_blocks(Console())
+    tl, tr, bl, br, horizontal, vertical = (
+        ("╭", "╮", "╰", "╯", "─", "│") if unicode_ok else ("+", "+", "+", "+", "-", "|")
+    )
+
+    def edge(char: str, *, width: int | None = None) -> Window:
+        return Window(char=char, width=width, height=1, style="class:frame")
+
+    frame = HSplit(
+        [
+            VSplit(
+                [
+                    edge(tl, width=1),
+                    edge(horizontal, width=1),
+                    Label(" Ask Sensei ", style="class:title", dont_extend_width=True),
+                    edge(horizontal),
+                    edge(tr, width=1),
+                ],
+                height=1,
+            ),
+            VSplit(
+                [
+                    edge(vertical, width=1),
+                    edge(" ", width=1),
+                    field,
+                    edge(" ", width=1),
+                    edge(vertical, width=1),
+                ],
+                height=1,
+            ),
+            VSplit([edge(bl, width=1), edge(horizontal), edge(br, width=1)], height=1),
+        ],
+        width=Dimension(max=78),
+        height=3,
+    )
+    style = Style.from_dict(
+        {"frame": "ansicyan", "title": "ansicyan bold", "placeholder": "ansibrightblack"}
+    )
+    return Application(
+        layout=Layout(frame, focused_element=field),
+        key_bindings=bindings,
+        # Mouse reporting intercepts trackpad scrolling in VS Code and other
+        # terminals. Leave it off at a fresh/empty prompt so scrollback works.
+        # A nonempty editing buffer can still receive click-to-position events.
+        mouse_support=Condition(lambda: bool(field.text)),
+        full_screen=False,
+        erase_when_done=False,
+        style=style,
+        color_depth=ColorDepth.DEPTH_1_BIT if "NO_COLOR" in os.environ else None,
+        input=input_stream,
+        output=output_stream,
+    )
+
+
+def print_interactive_plan(
+    suggestion: CommandSuggestion,
+    verdict: Verdict,
+    *,
+    show_explain: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Emphasize the exact command while leaving explanations and verdict legible."""
+    target = console or _default_console
+    if not target.is_terminal:
+        print_command_plan(suggestion, verdict, show_explain, target, standalone=True)
+        return
+
+    target.print()
+    target.print(Text("Proposed command", style="dim"), highlight=False)
+    # Keep the actual command on an unadorned, selectable line with no added
+    # borders, markup or whitespace. Let the terminal wrap long commands.
+    target.print(
+        Text(suggestion.command or "", style="bold bright_cyan"),
+        highlight=False,
+        no_wrap=True,
+        overflow="ignore",
+    )
+    target.print()
+    _print_field(target, "why", suggestion.explanation, "dim")
+    safety_style = _SAFETY_STYLES.get(verdict.level, "bold white")
+    _print_field(target, "safety", verdict.level, "dim", value_style=safety_style)
+    if verdict.level != "safe" and verdict.reasons:
+        _print_field(target, "reason", "; ".join(verdict.reasons), "dim")
+    if show_explain and suggestion.flag_breakdown:
+        _print_field(target, "flags", "", "dim")
+        for item in suggestion.flag_breakdown:
+            _print_bullet(target, item)
+    target.print()
+
+
+def print_interactive_actions(*, dry_run: bool = False, console: Console | None = None) -> None:
+    """Highlight selectable actions without making Run the default."""
+    # Actions belong to stdout, matching the existing interactive CLI.
+    target = console or Console()
+    if dry_run:
+        target.print("Dry-run: command not executed.", style="dim")
+    actions = Text.assemble(("Copy [c]", "bold cyan"))
+    if not dry_run:
+        actions.append("   ")
+        actions.append("Run [r]", style="bold green")
+    actions.append("   ")
+    actions.append("Skip [s]", style="bold")
+    target.print(actions, highlight=False)
+    target.print(Text("Or type a correction", style="dim"), highlight=False)
 
 
 def print_answer(summary: str, console: Console | None = None) -> None:

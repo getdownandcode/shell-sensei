@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sys
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,8 @@ from shell_sensei.models import CommandSuggestion, Verdict
 from shell_sensei.ui import (
     ASCII_FALLBACK_BANNER,
     BANNER_LINES,
+    _build_input_app,
+    _input_placeholder,
     confirm_recipe_save,
     format_recipe_value,
     print_answer,
@@ -19,7 +22,10 @@ from shell_sensei.ui import (
     print_clarification,
     print_command_plan,
     print_error,
+    print_interactive_actions,
+    print_interactive_plan,
     print_recipe_preview,
+    read_interactive_input,
 )
 
 
@@ -232,3 +238,148 @@ def test_confirm_recipe_save_uses_repr_for_target_prompt(monkeypatch: pytest.Mon
 
     assert confirm_recipe_save(Path(" lead.toml ")) is False
     assert repr(" lead.toml ") in prompts[0]
+
+
+@pytest.mark.parametrize("width", [38, 100])
+def test_interactive_presentation_preserves_literal_command_and_order(width: int) -> None:
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=True, color_system=None, width=width)
+    command = "grep '[a-z]' app.log"
+    suggestion = CommandSuggestion(
+        command=command, explanation="Find lowercase letters.", reads_only=True
+    )
+    print_interactive_plan(suggestion, Verdict(level="safe", reasons=[]), console=console)
+    print_interactive_actions(console=console)
+    output = buf.getvalue()
+    assert command in output.splitlines()
+    assert output.index(command) < output.index("why") < output.index("safety")
+    assert "Copy [c]" in output and "Run [r]" in output and "Skip [s]" in output
+    assert "Or type a correction" in output
+
+
+def test_interactive_dry_run_hides_run_action() -> None:
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=True, color_system=None, width=80)
+    print_interactive_actions(dry_run=True, console=console)
+    assert "Dry-run: command not executed." in buf.getvalue()
+    assert "Run [r]" not in buf.getvalue()
+
+
+def test_redirected_input_uses_plain_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("shell_sensei.ui._has_editable_terminal", lambda: False)
+    monkeypatch.setattr(
+        "builtins.input", lambda prompt: "list files" if prompt == "sensei> " else ""
+    )
+    assert read_interactive_input() == "list files"
+
+
+def test_contextual_placeholder() -> None:
+    assert _input_placeholder(active=False, pending=False) == "Describe what you want to do..."
+    assert (
+        _input_placeholder(active=True, pending=False)
+        == "Choose an action or describe a correction..."
+    )
+    assert _input_placeholder(active=False, pending=True) == "Answer the question or type cancel..."
+
+
+def test_real_input_edits_and_submits() -> None:
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    with create_pipe_input() as pipe:
+        app = _build_input_app(
+            "Describe what you want to do...", input_stream=pipe, output_stream=DummyOutput()
+        )
+        # Type a typo, move left, delete it, insert the right character, then submit.
+        pipe.send_text("gti status")
+        pipe.send_bytes(b"\x01\x1b[C\x1b[3~\x1b[Ct\r")
+        assert app.run() == "git status"
+
+
+@pytest.mark.parametrize(("key", "error"), [(b"\x03", KeyboardInterrupt), (b"\x04", EOFError)])
+def test_real_input_exit_keys(key: bytes, error: type[BaseException]) -> None:
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    with create_pipe_input() as pipe:
+        app = _build_input_app("Ask anything...", input_stream=pipe, output_stream=DummyOutput())
+        pipe.send_bytes(key)
+        with pytest.raises(error):
+            app.run()
+
+
+def test_colored_terminal_mouse_edit_inside_frame() -> None:
+    if sys.platform == "win32":
+        pytest.skip("POSIX pseudo-terminal")
+
+    import fcntl
+    import os
+    import pty
+    import select
+    import struct
+    import subprocess
+    import termios
+    import time
+
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            "from shell_sensei.ui import read_interactive_input; "
+            "print('SUBMITTED:'+repr(read_interactive_input())); "
+            "print('NEXT:'+repr(read_interactive_input(active=True)))",
+        ],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env={**os.environ, "TERM": "xterm-256color"},
+    ) as proc:
+        os.close(slave)
+
+        def read_until(needle: bytes) -> bytes:
+            data = b""
+            deadline = time.monotonic() + 10
+            while needle not in data:
+                remaining = max(0, deadline - time.monotonic())
+                if not select.select([master], [], [], remaining)[0]:
+                    pytest.fail(f"Timed out waiting for the terminal editor: {data!r}")
+                chunk = os.read(master, 65536)
+                data += chunk
+                if b"\x1b[6n" in chunk:
+                    # Emulate a terminal cursor-position response at screen origin.
+                    os.write(master, b"\x1b[1;1R")
+            return data
+
+        try:
+            initial = read_until(b"Describe what you want to do")
+            assert b"Ask Sensei" in initial
+            assert b"sensei>" not in initial
+            # Mouse capture stays off until there is editable text. Native
+            # two-finger scrollback belongs to the terminal at an idle prompt.
+            assert b"\x1b[?1000h" not in initial
+            assert b"\x1b[?1006h" not in initial
+            os.write(master, b"gti status")
+            editing = read_until(b"gti status")
+            assert b"\x1b[?1000h" in editing
+            assert b"\x1b[?1006h" in editing
+            # Click immediately after the typo; backspace twice and replace it.
+            os.write(master, b"\x1b[<0;6;2M\x1b[<0;6;2m\x7f\x7fit\r")
+            # The next fresh input must release capture, including after
+            # submitting an editable prompt. Scroll gestures are native again.
+            submitted = read_until(b"Choose an action or describe a correction")
+            assert b"SUBMITTED:'git status'" in submitted
+            assert b"\x1b[?1000l" in submitted
+            assert b"\x1b[?1006l" in submitted
+            after_submit = submitted.split(b"SUBMITTED:'git status'", 1)[1]
+            assert b"\x1b[?1000h" not in after_submit
+            assert b"\x1b[?1006h" not in after_submit
+            os.write(master, b"skip\r")
+            assert b"NEXT:'skip'" in read_until(b"NEXT:'skip'")
+            assert proc.wait(timeout=10) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            os.close(master)

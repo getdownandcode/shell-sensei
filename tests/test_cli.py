@@ -2878,7 +2878,11 @@ cli.main()
 """
     master, slave = pty.openpty()
     with subprocess.Popen(
-        [sys.executable, "-c", program], stdin=slave, stdout=slave, stderr=slave
+        [sys.executable, "-c", program],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env={**os.environ, "TERM": "dumb"},
     ) as process:
         os.close(slave)
 

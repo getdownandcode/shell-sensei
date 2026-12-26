@@ -678,3 +678,75 @@ def test_model_not_found_has_actionable_recovery_without_fallback_or_key_echo(
     assert "sensei config --model <provider/model>" in message
     assert "sensei doctor" in message
     assert secret not in message
+
+
+@pytest.mark.parametrize(
+    ("assignment", "withheld"),
+    [
+        ("--env POSTGRES_PASSWORD", False),
+        ("-e POSTGRES_PASSWORD=synthetic-test-password", True),
+        ('--env POSTGRES_PASSWORD="$POSTGRES_PASSWORD"', True),
+        ("--env POSTGRES_PASSWORD=YOUR_PASSWORD", True),
+    ],
+)
+def test_postgres_docker_proposal_preserves_credential_safety(
+    monkeypatch: pytest.MonkeyPatch, assignment: str, withheld: bool
+) -> None:
+    """Exercise the actual proposal and interactive copy path without running Docker."""
+    from typer.testing import CliRunner
+
+    from shell_sensei import cli
+    from shell_sensei.models import AppConfig
+
+    ctx = Context(os="macOS", shell="zsh", cwd="/tmp/project", tools=["docker"])
+    command = f"docker run -d --name postgres {assignment} -p 127.0.0.1:5432:5432 postgres:17"
+    prompt = "what is the Docker command to download and run PostgreSQL in a container?"
+    captured: list[str] = []
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        assert model == "openai/mock"
+        assert prompt in json.loads(messages[1]["content"])["request"]
+        instructions = messages[0]["content"]
+        assert "--env POSTGRES_PASSWORD (no equals sign or value)" in instructions
+        assert "Never disable authentication" in instructions
+        return json.dumps(
+            {
+                "command": command,
+                "explanation": "Set POSTGRES_PASSWORD privately before starting Sensei.",
+                "reads_only": False,
+                "clarification": None,
+                "flag_breakdown": None,
+            }
+        )
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    monkeypatch.setattr(cli, "load_config", lambda *a, **kw: AppConfig(model="openai/mock"))
+    monkeypatch.setattr(cli, "detect_context", lambda: ctx)
+    monkeypatch.setattr(cli, "confirm_copy", lambda cmd: cmd == command)
+
+    def copy(cmd: str) -> bool:
+        captured.append(cmd)
+        return True
+
+    monkeypatch.setattr(cli, "copy_command", copy)
+    monkeypatch.setattr(cli, "run_command", lambda *a, **kw: pytest.fail("Must not execute Docker"))
+    monkeypatch.setattr(
+        cli, "summarize_output", lambda *a, **kw: pytest.fail("Must not summarize Docker output")
+    )
+    # Exercise real credential detection even if a local value exists.
+    monkeypatch.setenv("POSTGRES_PASSWORD", "synthetic-local-value")
+
+    result = CliRunner().invoke(cli.app, ["-i"], input=f"{prompt}\nc\nexit\n")
+    assert result.exit_code == 0, result.output
+    assert "synthetic-local-value" not in result.output
+    assert contains_secret(command) is withheld
+    if withheld:
+        assert command not in result.output
+        assert "withheld" in result.output
+        assert "Set its value outside Sensei." in result.output
+        assert captured == []
+    else:
+        assert command in result.output
+        assert "caution" in result.output
+        assert "Set POSTGRES_PASSWORD privately" in result.output
+        assert captured == [command]
