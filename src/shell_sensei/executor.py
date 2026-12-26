@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import codecs
 import contextlib
+import io
 import os
 import shutil
 import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
-from typing import IO, Any
+from typing import IO, Any, cast
 
 from shell_sensei.models import ExecutionResult
 
-_READ_CHARS = 4096
+_READ_BYTES = 8192
 
 
 def _truncation_marker(omitted: int) -> bytes:
@@ -71,9 +74,6 @@ def _build_popen_spec(
     kwargs: dict[str, Any] = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
         "cwd": cwd,
     }
 
@@ -81,35 +81,45 @@ def _build_popen_spec(
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         if creationflags:
             kwargs["creationflags"] = creationflags
-        if shell.lower() == "powershell":
-            kwargs["shell"] = False
-            return ["powershell", "-NoProfile", "-Command", command], kwargs
+    else:
+        kwargs["start_new_session"] = True
+
+    shell = shell.lower()
+    if shell == "powershell":
+        executable = shutil.which("pwsh") or shutil.which("powershell")
+        if executable is None:
+            raise FileNotFoundError("PowerShell is not installed or not on PATH")
+        return [executable, "-NoProfile", "-Command", command], kwargs
+
+    if shell in ("bash", "zsh", "fish", "sh"):
+        executable = shutil.which(shell)
+        if executable is None:
+            raise FileNotFoundError(f"Shell '{shell}' is not installed or not on PATH")
+        # shell=True on Windows selects cmd.exe, regardless of SHELL.
+        # Use the approved shell directly so syntax is interpreted only once.
+        return [executable, "-c", command], kwargs
+
+    if shell == "cmd" and os.name == "nt":
         kwargs["shell"] = True
         return command, kwargs
-
-    kwargs["shell"] = True
-    kwargs["start_new_session"] = True
-    if shell in ("bash", "zsh", "fish"):
-        resolved = shutil.which(shell)
-        if resolved:
-            kwargs["executable"] = resolved
-    return command, kwargs
+    raise FileNotFoundError(f"Shell '{shell}' is not supported on this platform")
 
 
-def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
     """Terminate a running child process and its whole process tree."""
-    if proc.poll() is not None:
-        return
-
     if os.name == "nt":
+        if proc.poll() is not None:
+            return
         # proc.terminate() alone leaves grandchildren orphaned on Windows.
         try:
-            subprocess.run(
+            killed = subprocess.run(
                 ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                 capture_output=True,
                 timeout=5,
                 check=False,
             )
+            if killed.returncode != 0 and proc.poll() is None:
+                proc.kill()
         except (OSError, subprocess.TimeoutExpired):
             with contextlib.suppress(OSError):
                 proc.kill()
@@ -120,21 +130,22 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
     killpg = getattr(os, "killpg", None)
     if killpg is not None:
         sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        # The shell can exit before a descendant that still owns a pipe.
+        # Signal the dedicated process group even if its leader was reaped.
         try:
             killpg(proc.pid, signal.SIGTERM)
+            # Do not reap the group leader before our final signal. Its PID
+            # must not become available for an unrelated process group.
+            time.sleep(0.1)
+            killpg(proc.pid, sigkill)
         except OSError:
-            proc.terminate()
-        try:
-            proc.wait(timeout=1.0)
-            return
-        except subprocess.TimeoutExpired:
-            try:
-                killpg(proc.pid, sigkill)
-            except OSError:
+            # ESRCH (already gone), or EPERM on a just-emptied Darwin group.
+            # Popen.kill checks the direct child's liveness before signaling.
+            with contextlib.suppress(OSError):
                 proc.kill()
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=2.0)
-            return
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2.0)
+        return
 
     proc.terminate()
     try:
@@ -144,7 +155,7 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
 
 
 def _drain_stream(
-    pipe: IO[str] | None,
+    pipe: IO[bytes] | None,
     capture: _OutputCapture,
     combined: _OutputCapture,
     lock: threading.Lock,
@@ -155,17 +166,28 @@ def _drain_stream(
     """Drain a subprocess pipe without buffering unbounded lines."""
     if pipe is not None:
         with pipe:
-            while chunk := pipe.readline(_READ_CHARS):
-                data = chunk.encode("utf-8")
-                with lock:
-                    capture.append(data)
-                    combined.append(data)
-                if stream:
-                    if on_output is not None:
-                        on_output(chunk)
-                    else:
-                        fallback_stream.write(chunk)
-                        fallback_stream.flush()
+            # read1 returns already-flushed bytes even without a trailing newline.
+            # A decoder per pipe preserves UTF-8 and CRLF across chunk boundaries.
+            reader = cast(io.BufferedReader, pipe)
+            decoder = io.IncrementalNewlineDecoder(
+                codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True
+            )
+            while True:
+                raw = reader.read1(_READ_BYTES)
+                chunk = decoder.decode(raw, final=not raw)
+                if chunk:
+                    data = chunk.encode("utf-8")
+                    with lock:
+                        capture.append(data)
+                        combined.append(data)
+                    if stream:
+                        if on_output is not None:
+                            on_output(chunk)
+                        else:
+                            fallback_stream.write(chunk)
+                            fallback_stream.flush()
+                if not raw:
+                    break
     with lock:
         capture.finished = True
 
@@ -206,7 +228,14 @@ def run_command(
     returncode = 1
 
     try:
-        returncode = proc.wait(timeout=timeout_seconds)
+        # Pipe readers signal completion without Popen.wait(timeout)'s polling
+        # delay. Both streams and the shell share the same wall-clock budget.
+        deadline = time.monotonic() + timeout_seconds
+        for reader in (t_out, t_err):
+            reader.join(timeout=max(0.0, deadline - time.monotonic()))
+            if reader.is_alive():
+                raise subprocess.TimeoutExpired(command, timeout_seconds)
+        returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         timed_out = True
         _terminate_process_group(proc)
@@ -216,7 +245,7 @@ def run_command(
                 polled = proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 polled = None
-        returncode = polled if polled is not None else 124
+        returncode = polled or 124
     except KeyboardInterrupt:
         interrupted = True
         _terminate_process_group(proc)

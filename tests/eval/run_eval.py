@@ -1476,7 +1476,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: Could not write JSON report '{args.json_out}': {exc}", file=sys.stderr)
             return 1
 
-    return 0 if any(item.error is None for item in report.results) else 1
+    return 0 if report.total > 0 and report.passed_count == report.total else 1
 
 
 if __name__ == "__main__":

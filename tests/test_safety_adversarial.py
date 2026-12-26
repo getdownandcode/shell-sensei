@@ -168,3 +168,35 @@ def test_unparseable_and_empty_are_caution_not_safe() -> None:
     assert classify("", ctx).level == "caution"
     assert classify('ls "unclosed', ctx).level == "caution"
     assert classify("rm -rf '/", ctx).level == "caution"
+
+
+def test_branches_and_all_find_actions_still_apply_block_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Use an inert sentinel and never invoke a shell.
+    from shell_sensei import safety
+
+    monkeypatch.setattr(safety, "BLOCKED_COMMANDS", frozenset({"policy-sentinel"}))
+    for command in (
+        "if test -d .; then policy-sentinel; fi",
+        "if test -f fixture; then echo yes; else policy-sentinel; fi",
+        "find . -exec echo {} + -exec policy-sentinel {} +",
+    ):
+        assert classify(command, _posix_ctx()).level == "blocked"
+
+
+def test_file_writing_flags_respect_protected_destinations(monkeypatch: pytest.MonkeyPatch) -> None:
+    from shell_sensei import safety
+
+    monkeypatch.setattr(safety, "SYSTEM_WRITE_PREFIXES", ("protected-fixture/",))
+    for command in (
+        "sort --output=protected-fixture/report records.txt",
+        "sort -uo protected-fixture/report records.txt",
+        "uniq -c records.txt protected-fixture/report",
+        "uniq -f 1 records.txt protected-fixture/report",
+        "uniq -- records.txt protected-fixture/report",
+        "git diff --output protected-fixture/report",
+        "find . -fprint protected-fixture/report",
+        "pip list --log protected-fixture/report",
+    ):
+        assert classify(command, _posix_ctx()).level == "blocked"

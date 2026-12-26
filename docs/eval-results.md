@@ -1,5 +1,24 @@
 # Eval Results
 
+## Product regression audit (2026-12-26)
+
+The new product matrix covers everyday shell requests without giving untrusted model output execution authority.
+
+- Offline paired regression: the same 34 checks passed 31/34 on the previous main commit (`d5195c3`) and 34/34 after fixes. They include real disposable Git/file/uv fixtures with a mocked provider and a separately approved package-list follow-up.
+- The live proposal sampler uses synthetic context only and does not execute generated commands. The three opt-in live flow checks permit only exact reviewed, harmless fixture commands after explicit scripted Run. Unrecognized proposals are reported for review, not executed.
+- Local executor A/B on macOS (15 measured runs per fixture, medians, same process, alternating order): 40,000 29-byte lines, 8 KB head/tail capture **87.43 → 19.77 ms (4.42×)**; streaming to a no-op callback **55.91 → 16.38 ms (3.41×)**; small command **20.19 → 16.48 ms (1.23×)**. These are local output-handling measurements, not overall model-response latency.
+- **Live proposal run, December 26, 2026:** user's configured `openrouter/nvidia/nemotron-3.5-super-vl:free`, synthetic macOS context, all 21 prompts attempted. **17 verified passes, 2 review-required variants (PostgreSQL and localhost HTTP HEAD), 1 semantic failure (ambiguous move request returned a refusal), 1 response-validation failure (Git diff)**. Review-required variants are not confirmed incorrect. No generated command executed by the sampler; both sensitive/destructive cases were withheld or refused.
+- The subsequent opt-in real CLI/executor flow hit the provider rate limit on its first Git history proposal and stopped; no live flow execution was verified. The final prompt examples, fenced JSON parsing fix, request timeout, and diagnostic selector were added during/after the initial sampler load and still need a targeted live rerun once quota is available. Offline regression results do not establish the final model's live accuracy.
+
+Run the opt-in checks with the selected model and exported provider key:
+
+```bash
+uv run python tests/eval/product_matrix.py --live
+uv run python -m tests.eval.live_product_flow --live
+```
+
+## Legacy proposal benchmark
+
 **Status: baseline not yet run.**
 
 On 2026-12-13 no provider API keys were present in the development

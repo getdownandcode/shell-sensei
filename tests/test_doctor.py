@@ -139,16 +139,18 @@ def test_run_doctor_unknown_provider_warns_and_skips_ping(
     assert report.ok is True
     assert report.checks[1].status == "warn"
     assert "Unknown provider" in report.checks[1].detail
+    assert "doctor: ok" not in format_report(report)
+    assert "warning(s)" in format_report(report)
     assert report.checks[2].status == "warn"
     assert report.checks[2].detail.startswith("skipped:")
 
 
+@pytest.mark.parametrize("secret", ["gsk_secret_token_do_not_expose", "X@987"])
 def test_run_doctor_ping_llm_error_marks_model_error_without_key_leak(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secret: str
 ) -> None:
     _clear_all_api_keys(monkeypatch)
     _mock_context(monkeypatch)
-    secret = "gsk_secret_token_do_not_expose"
     monkeypatch.setenv("GROQ_API_KEY", secret)
 
     cfg_path = tmp_path / "config.toml"
@@ -351,3 +353,17 @@ def test_run_doctor_no_saved_model_and_no_env_errors(
     assert "GEMINI_API_KEY" in report.checks[1].detail
     assert "sensei config" in report.checks[1].detail
     assert report.checks[2].status == "warn"
+
+
+def test_unavailable_work_directory_is_reported_without_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_all_api_keys(monkeypatch)
+
+    def missing_cwd() -> Context:
+        raise FileNotFoundError("working directory no longer exists")
+
+    monkeypatch.setattr("shell_sensei.doctor.detect_context", missing_cwd)
+    report = run_doctor(tmp_path / "config.toml")
+    assert report.checks[-1].status == "error"
+    assert "accessible directory" in report.checks[-1].detail

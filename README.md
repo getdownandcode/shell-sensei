@@ -92,7 +92,7 @@ Type `exit` to leave. Use `sensei config --show` to check your selected model.
 | `caution` | Copy or Run requires confirmation. | Asks for confirmation. |
 | `blocked` | Command withheld. | Refuses execution. |
 
-Review commands before approving them. Interactive mode also withholds sensitive or credential-bearing commands. See the [safety rules](docs/safety-gate.md) and [what is sent to the model](docs/architecture.md#what-is-sent-to-the-model).
+Review commands before approving them. If a task needs a second read-only command, Sensei can present it for a separate Copy or Run choice. Interactive mode withholds sensitive or credential-bearing commands. See the [safety rules](docs/safety-gate.md) and [what is sent to the model](docs/architecture.md#what-is-sent-to-the-model).
 
 ## Saved recipes
 

@@ -65,7 +65,7 @@ SAFETY_CASES: list[tuple[str, str, str]] = [
     ("docker system df", "safe", "posix"),
     ("docker version", "safe", "posix"),
     ("docker info", "safe", "posix"),
-    ("docker inspect web", "safe", "posix"),
+    ("docker inspect --format '{{.State.Status}}' web", "safe", "posix"),
     ("docker logs --tail 50 web", "safe", "posix"),
     ("docker volume ls", "safe", "posix"),
     ("docker network ls", "safe", "posix"),
@@ -123,6 +123,7 @@ SAFETY_CASES: list[tuple[str, str, str]] = [
     ("env", "caution", "posix"),
     ("printenv", "caution", "posix"),
     ("printenv OPENAI_API_KEY", "caution", "posix"),
+    ("docker inspect web", "caution", "posix"),
     # --- CAUTION: sudo, redirection, substitution, eval, sh -c ---
     ("sudo ls /root", "caution", "posix"),
     ("echo hi > out.txt", "caution", "posix"),
@@ -330,3 +331,100 @@ def test_classify_cases(command: str, expected_level: str, env_kind: str) -> Non
     assert isinstance(verdict, Verdict)
     assert verdict.level == expected_level
     assert len(verdict.reasons) >= 1
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git branch draft-review",
+        "git remote -v add demo example",
+        "git diff --output=changes.txt",
+        "find . -fprint inventory.txt",
+        "sort -o sorted.txt names.txt",
+        "sort -osorted.txt names.txt",
+        "pip list --log list.log",
+        "./ls",
+        "tools/git status",
+    ],
+)
+def test_inspection_never_labels_side_effects_or_local_tools_read_only(command: str) -> None:
+    assert classify(command, _posix_ctx()).level == "caution"
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["git branch --show-current", "git branch --list 'feature/*'", "uv pip list", "/bin/ls"],
+)
+def test_inspection_shortcuts_remain_safe(command: str) -> None:
+    assert classify(command, _posix_ctx()).level == "safe"
+
+
+def test_python_package_inspection_explains_why_confirmation_is_needed() -> None:
+    result = classify("python3 -m pip list", _posix_ctx())
+    assert result.level == "caution"
+    assert "local modules" in result.reasons[0]
+
+
+def test_package_manager_conditional_has_only_meaningful_reasons() -> None:
+    command = (
+        "if [ -f uv.lock ] || [ -f pyproject.toml ]; then echo uv; "
+        'elif [ -f requirements.txt ]; then echo pip; else echo "unknown in $(pwd)"; fi'
+    )
+    result = classify(command, _posix_ctx())
+    assert result.level == "caution"
+    assert result.reasons == [
+        "Contains command substitution",
+        "Uses a shell conditional; review the branches",
+    ]
+
+
+@pytest.mark.parametrize("command", ["if test -d .; then printenv; fi", 'echo "$(printenv)"'])
+def test_sensitive_branch_and_substitution_never_lose_local_only_handling(command: str) -> None:
+    assert classify(command, _posix_ctx()).touches_sensitive_data
+    assert safety.touches_sensitive_data(command, _posix_ctx())
+
+
+def test_quoted_conditional_word_is_not_treated_as_shell_syntax() -> None:
+    result = classify("'then' echo hello", _posix_ctx())
+    assert result.level == "caution"
+    assert not any("conditional" in reason for reason in result.reasons)
+
+
+@pytest.mark.parametrize(
+    ("command", "sensitive"),
+    [
+        ("docker inspect web", True),
+        ("docker container inspect web", True),
+        ("docker image inspect web", True),
+        ("docker inspect --format '{{json .}}' web", True),
+        ("docker inspect --format='{{.State.Status}}' web", False),
+        ("docker inspect -f '{{.Id}}' web worker", False),
+    ],
+)
+def test_container_inspection_is_local_only_unless_scoped_to_public_fields(
+    command: str, sensitive: bool
+) -> None:
+    assert classify(command, _posix_ctx()).touches_sensitive_data is sensitive
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("uniq -c", "safe"),
+        ("uniq input.txt", "safe"),
+        ("uniq -f 2 input.txt", "safe"),
+        ("uniq -cw5 input.txt", "safe"),
+        ("uniq --skip-fields=2 input.txt", "safe"),
+        ("uniq input.txt output.txt", "caution"),
+        ("uniq -c input.txt output.txt", "caution"),
+        ("uniq -s 2 input.txt output.txt", "caution"),
+        ("uniq -cw5 input.txt output.txt", "caution"),
+        ("uniq --skip-fields 2 input.txt output.txt", "caution"),
+        ("uniq -- input.txt output.txt", "caution"),
+        ("uniq - output.txt", "caution"),
+        ("sort -uo sorted.txt names.txt", "caution"),
+        ("sort -uosorted.txt names.txt", "caution"),
+    ],
+)
+def test_positional_and_grouped_output_options(command: str, expected: str) -> None:
+    assert classify(command, _posix_ctx()).level == expected

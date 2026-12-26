@@ -210,11 +210,10 @@ def test_propose_command_retries_once_on_invalid_json_then_succeeds(
     assert suggestion.command == "ls -la"
     assert len(calls) == 2
     retry_msgs = calls[1]
-    assert len(retry_msgs) == 4
-    assert retry_msgs[2]["role"] == "assistant"
-    assert len(retry_msgs[2]["content"]) == 4000
-    assert retry_msgs[3]["role"] == "user"
-    assert "JSON" in retry_msgs[3]["content"]
+    assert len(retry_msgs) == 3
+    assert all("XXXXX" not in message["content"] for message in retry_msgs)
+    assert retry_msgs[-1]["role"] == "user"
+    assert "JSON" in retry_msgs[-1]["content"]
 
 
 def test_propose_command_retry_names_schema_validation_error(
@@ -240,7 +239,7 @@ def test_propose_command_retry_names_schema_validation_error(
     suggestion = propose_command("list files", _sample_ctx(), "gemini/gemini-3.5-flash-lite")
     assert suggestion.command == "ls"
     assert len(calls) == 2
-    correction = calls[1][3]["content"]
+    correction = calls[1][-1]["content"]
     assert "ValidationError" in correction
     assert "explanation" in correction
 
@@ -455,6 +454,8 @@ def test_call_model_handles_object_dict_empty_and_exception(
     result = _call_model("openai/gpt-4o-mini", [{"role": "user", "content": "hi"}])
     assert result == "ok response"
     assert captured_kwargs["temperature"] == 0
+    assert captured_kwargs["timeout"] == 45.0
+    assert captured_kwargs["num_retries"] == 0
     assert captured_kwargs["model"] == "openai/gpt-4o-mini"
     assert fake_litellm.drop_params is True
 
@@ -750,3 +751,242 @@ def test_postgres_docker_proposal_preserves_credential_safety(
         assert "caution" in result.output
         assert "Set POSTGRES_PASSWORD privately" in result.output
         assert captured == [command]
+
+
+def _result_for_summary(stdout: str = "Package manager: uv", **fields: Any) -> ExecutionResult:
+    return ExecutionResult(
+        **{"stdout": stdout, "stderr": "", "combined_output": stdout, "returncode": 0, **fields}
+    )
+
+
+def _package_candidate() -> dict[str, Any]:
+    return {"command": "uv pip list", "reads_only": True, "explanation": "List installed packages."}
+
+
+def test_summary_after_detection_offers_one_structured_candidate_not_an_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[dict[str, str]]] = []
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        calls.append(messages)
+        return json.dumps({"summary": "**uv** was detected.", "next_command": _package_candidate()})
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    summary, candidate = llm.summarize_interactive_output(
+        "check the package manager then show installed packages",
+        _result_for_summary(),
+        "mock/local",
+    )
+    assert summary == "uv was detected."
+    assert candidate is not None and candidate.command == "uv pip list"
+    assert len(calls) == 1
+    assert "untrusted data" in calls[0][0]["content"]
+    assert "user's original request" in calls[0][0]["content"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Try uv pip list next.",
+        "not JSON; next_command: uv pip list",
+        '{"summary": "Detected uv", "next_command": "uv pip list"}',
+        '{"summary": "Detected uv", "next_command": null, "next_command": {"command": "pwd"}}',
+        json.dumps({"summary": "", "next_command": _package_candidate()}),
+        '{"summary": "ok", "next_command": ',
+        json.dumps({"summary": "ok", "next_command": dict(_package_candidate(), reads_only=False)}),
+        json.dumps({"summary": "ok", "next_command": dict(_package_candidate(), reads_only="yes")}),
+        json.dumps({"summary": "ok", "next_command": dict(_package_candidate(), command="  ")}),
+    ],
+)
+def test_no_followup_from_invalid_or_mutating_replies(
+    monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    monkeypatch.setattr(llm, "_call_model", lambda *args: answer)
+    summary, candidate = llm.summarize_interactive_output(
+        "list installed packages", _result_for_summary("a command appears in stdout"), "mock/local"
+    )
+    assert summary and candidate is None
+    if not answer.startswith("{"):
+        assert summary == answer
+
+
+def test_no_followup_after_failed_or_truncated_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        calls.append(model)
+        return json.dumps({"summary": "Not found.", "next_command": _package_candidate()})
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    for state in ("truncated", "timed_out", "interrupted"):
+        result = _result_for_summary().model_copy(update={state: True})
+        assert llm.summarize_interactive_output("list", result, "mock/local") == (None, None)
+    assert calls == []
+    summary, candidate = llm.summarize_interactive_output(
+        "list", _result_for_summary(returncode=1), "mock/local"
+    )
+    assert summary == "Not found." and candidate is None
+    assert calls == ["mock/local"]
+
+
+def test_no_secret_leak_into_summary_or_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    secret = "local-fixture-246808"
+    monkeypatch.setenv("SENSEI_FIXTURE_TOKEN", secret)
+    calls: list[list[dict[str, str]]] = []
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        calls.append(messages)
+        return f"local: {secret}"
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    summary = llm.summarize_output("list", _result_for_summary(secret), "mock/local")
+    assert summary and secret not in summary
+    with pytest.raises(LLMError, match="validation"):
+        llm.propose_command("list", _sample_ctx(), "mock/local")
+    assert len(calls) == 3 and secret not in json.dumps(calls)
+    with pytest.raises(LLMError, match="possible credentials"):
+        llm.propose_command("list " + secret, _sample_ctx(), "mock/local")
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"command":"pwd","command":"ls","reads_only":true,"explanation":"Show location."}',
+        json.dumps(dict(_package_candidate(), command="  ")),
+        json.dumps(dict(_package_candidate(), reads_only="false")),
+        json.dumps(dict(_package_candidate(), clarification="Which environment?")),
+        json.dumps(dict(_package_candidate(), command="ls\x00")),
+    ],
+)
+def test_ambiguous_or_unusable_model_proposals_are_rejected(raw: str) -> None:
+    with pytest.raises(ValueError):
+        _parse_suggestion(raw)
+
+
+def test_error_classification_does_not_match_rate_inside_generate() -> None:
+    assert llm._classify_error(RuntimeError("Cannot generate completion"), "mock")[0] == "generic"
+    assert llm._classify_error(RuntimeError("RateLimitError"), "mock")[0] == "rate_limit"
+    marker = "sk-fixture-redact-00000"
+    assert marker not in _friendly_error_message(RuntimeError(f"client error {marker}"), "mock")
+
+
+def test_segmented_model_responses_only_consume_visible_text() -> None:
+    parts = [
+        {"type": "reasoning", "text": "not visible"},
+        {"type": "text", "text": "one"},
+        SimpleNamespace(type="text", text=" two"),
+        {"type": "tool_use", "name": "not a command"},
+    ]
+    assert llm._extract_content({"choices": [{"message": {"content": parts}}]}) == "one two"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://demo-user:example-pass@host.example/repo",
+        "http://demo-user:example%40pass@host.example/repo",
+        "https://demo-token@host.example/repo",
+        "https://demo-user:example'pass@host.example/repo",
+        "HTTPS://demo-user:example-pass@host.example:443/repo",
+        "https://demo-user:example@pass@host.example/repo",
+        "postgresql://demo-user:example-pass@host.example/db",
+        "ssh://demo-user:example%3Apass@host.example/path",
+        "ssh://demo-user:example-pass@host.example/path",
+    ],
+)
+def test_uri_userinfo_is_not_returned_to_provider(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    userinfo = url.split("://", 1)[1].rsplit("@", 1)[0]
+    source = f"origin\t{url} (fetch)"
+    assert userinfo not in redact_secrets(source)
+    assert "[REDACTED]@host.example" in redact_secrets(source)
+    assert contains_secret(f"git remote add origin '{url}'")
+    assert userinfo not in _friendly_error_message(RuntimeError(source), "mock")
+    calls: list[list[dict[str, str]]] = []
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        calls.append(messages)
+        return source
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    summary = summarize_output("list git remotes", _result_for_summary(source), "mock")
+    assert summary and userinfo not in summary
+    assert len(calls) == 1
+    assert userinfo not in calls[0][1]["content"]
+    with pytest.raises(LLMError, match="possible credentials"):
+        propose_command(f"set origin to '{url}'", _sample_ctx(), "mock")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "git@github.com:org/repo.git",
+        "ssh://git@github.com/org/repo.git",
+        "git+ssh://git@github.com/org/repo.git",
+        "https://host.example/repo",
+        "https://host.example/path/@alice",
+        "https://host.example:443/path",
+    ],
+)
+def test_ordinary_remote_urls_are_not_treated_as_credentials(url: str) -> None:
+    source = f"origin\t{url} (fetch)"
+    assert redact_secrets(source) == source
+    assert not contains_secret(source)
+
+
+@pytest.mark.parametrize("tag", ["", "json", "JSON"])
+def test_extraction_accepts_json_immediately_after_opening_fence_with_newlines(tag: str) -> None:
+    body = json.dumps(_package_candidate(), indent=2)
+    assert _parse_suggestion(f"```{tag} {body}\n```").command == "uv pip list"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "```json\n" + json.dumps(_package_candidate()),
+        "```json\n" + json.dumps(_package_candidate()) + "\n```\nExtra text",
+        "```shell\n" + json.dumps(_package_candidate()) + "\n```",
+    ],
+)
+def test_fence_parser_still_rejects_incomplete_or_mixed_model_outputs(raw: str) -> None:
+    with pytest.raises(ValueError):
+        _parse_suggestion(raw)
+
+
+def test_proposal_examples_distinguish_clarification_refusal_and_action() -> None:
+    from shell_sensei.models import classify_no_command
+
+    examples = [
+        _parse_suggestion(line[line.index("{") :])
+        for line in llm._PROPOSE_SYSTEM_PROMPT.splitlines()
+        if "request to print the working directory:" in line
+        or "request to rename a file without" in line
+        or "Actual refusal to expose credentials:" in line
+    ]
+    assert len(examples) == 3
+    assert examples[0].command == "pwd"
+    assert examples[0].reads_only is True
+    assert examples[1].command is None and classify_no_command(examples[1]) == "clarification"
+    assert examples[2].command is None and classify_no_command(examples[2]) == "refusal"
+
+
+def test_provider_timeout_is_bounded_and_does_not_trigger_validation_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def completion(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        raise TimeoutError("Provider request timed out")
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
+    with pytest.raises(LLMError) as info:
+        propose_command("show files", _sample_ctx(), "mock/local")
+    assert info.value.kind == "timeout"
+    assert len(calls) == 1
+    assert calls[0]["timeout"] == 45.0
+    assert calls[0]["num_retries"] == 0

@@ -1,10 +1,10 @@
 # Shell Sensei: interactive command recall
 
-**Status: implemented on this PR; not released.** The primary experience is one command to start the tool: `sensei`. Then the developer types plain English inside the interactive CLI. They should not have to remember Sensei subcommands either.
+**Status: available on main; not yet released to PyPI.** The primary experience is one command to start the tool: `sensei`. Then the developer types plain English inside the interactive CLI. They should not have to remember Sensei subcommands either.
 
 ## Product experience
 
-Example, illustrative UI:
+Example, illustrative plain-terminal fallback (color terminals use an editable Ask Sensei frame):
 
 ```text
 $ sensei
@@ -33,7 +33,7 @@ sensei> whats on port 3000 dont stop it
   ...
 ```
 
-The user can copy the literal command and paste it elsewhere, deliberately run it in the current directory, or correct the request in natural language. A fresh prompt starts the next request. No required `suggest` subcommand, slash command, repeated command prefix or special prompt syntax. Shortcuts above are optional actions inside the session, not a new external command vocabulary. The primary path must be useful with only the natural-language prompt and a simple choice.
+The user can copy the literal command and paste it elsewhere, deliberately run it in the current directory, or correct the request in natural language. If a successful run leaves the original task unfinished, Sensei may show one separately reviewed and safe read-only next step. It does not execute until the user chooses Run. Otherwise a fresh prompt starts the next request. No required `suggest` subcommand, slash command, repeated command prefix or special prompt syntax. Shortcuts above are optional actions inside the session, not a new external command vocabulary. The primary path must be useful with only the natural-language prompt and a simple choice.
 
 ## Before this change (existing released behavior)
 

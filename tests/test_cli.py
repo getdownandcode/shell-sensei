@@ -27,6 +27,16 @@ def _clear_api_key_envs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
         for env_name in env_names:
             monkeypatch.delenv(env_name, raising=False)
     monkeypatch.setattr(cli, "config_path", lambda: tmp_path / "isolated-config.toml")
+    # Existing entry-point scenarios use simple text summaries; only staged
+    # follow-up cases opt into a structured next action.
+    monkeypatch.setattr(
+        cli,
+        "summarize_interactive_output",
+        lambda prompt, result, model: (
+            cli.summarize_output(prompt, result, model),  # type: ignore[attr-defined]  # patched below
+            None,
+        ),
+    )
 
 
 def _sample_ctx(shell: str = "zsh") -> Context:
@@ -2859,7 +2869,7 @@ def fake_propose(prompt, ctx, model, *, active_user_task=None):
         assert active_user_task == ["last five commits shorter version pls"]
         return CommandSuggestion(command="git log -3 --oneline", explanation="Three commits.",
                                  reads_only=True, revises_previous=True)
-    assert prompt == "where am i" and active_user_task is None
+    assert prompt == "where am i and what is here" and active_user_task is None
     return CommandSuggestion(command="pwd", explanation="Current directory.", reads_only=True)
 
 def fake_copy(command):
@@ -2874,6 +2884,9 @@ cli.propose_command = fake_propose
 cli.copy_command = fake_copy
 cli.run_command = fake_run
 cli.summarize_output = lambda *a, **kw: "MOCK_SUMMARY"
+cli.summarize_interactive_output = lambda *a, **kw: (
+    "MOCK_SUMMARY", CommandSuggestion(command="ls", explanation="List entries.", reads_only=True)
+)
 cli.main()
 """
     master, slave = pty.openpty()
@@ -2910,13 +2923,17 @@ cli.main()
             copied = until_prompt()
             assert "MOCK_COPY:'git log -3 --oneline'" in copied
             assert "MOCK_RUN:" not in copied and "MOCK_SUMMARY" not in copied
-            os.write(master, b"where am i\n")
+            os.write(master, b"where am i and what is here\n")
             proposed = until_prompt()
             assert "\npwd\r\n" in proposed and "MOCK_RUN:" not in proposed
             os.write(master, b"r\n")
             executed = until_prompt()
             assert executed.count("MOCK_RUN:'pwd'") == 1
-            assert "MOCK_SUMMARY" in executed
+            assert "Next step" in executed and "MOCK_SUMMARY" in executed
+            assert "\nls\r\n" in executed and "MOCK_RUN:'ls'" not in executed
+            os.write(master, b"r\n")
+            second_run = until_prompt()
+            assert second_run.count("MOCK_RUN:'ls'") == 1 and "Next step" not in second_run
             os.write(master, b"exit\n")
             assert process.wait(timeout=10) == 0
         finally:
@@ -2961,6 +2978,7 @@ cli.propose_command = propose
 cli.run_command = run
 cli.copy_command = copy
 cli.summarize_output = lambda *args, **kw: "Summary."
+cli.summarize_interactive_output = lambda *args, **kw: ("Summary.", None)
 cli.main()
 """
     master, slave = pty.openpty()
@@ -3031,3 +3049,319 @@ cli.main()
             process.kill()
         process.wait()
         os.close(master)
+
+
+@pytest.mark.parametrize(
+    ("action", "expected_runs", "expected_copies"),
+    [
+        ("exit", ["echo uv"], []),
+        ("skip\nr", ["echo uv"], []),
+        ("copy\nr", ["echo uv"], ["uv pip list"]),
+        ("r\nr", ["echo uv", "uv pip list"], []),
+    ],
+)
+def test_package_query_gets_separate_review_not_auto_run(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    expected_runs: list[str],
+    expected_copies: list[str],
+) -> None:
+    _patch_basic_env(monkeypatch)
+    first = CommandSuggestion(command="echo uv", explanation="Identify manager", reads_only=True)
+    second = CommandSuggestion(command="uv pip list", explanation="List packages", reads_only=True)
+    calls: list[str] = []
+    copies: list[str] = []
+    summaries: list[str] = []
+
+    def run(command: str, **kwargs: object) -> ExecutionResult:
+        calls.append(command)
+        output = "uv" if command == first.command else "pytest 9"
+        return ExecutionResult(returncode=0, stdout=output, stderr="", combined_output=output)
+
+    def first_summary(
+        request: str,
+        result: ExecutionResult,
+        model: str,
+    ) -> tuple[str, CommandSuggestion]:
+        summaries.append(result.stdout)
+        return "uv detected.", second
+
+    def copy(command: str) -> bool:
+        copies.append(command)
+        return True
+
+    monkeypatch.setattr(cli, "propose_command", lambda *a, **kw: first)
+    monkeypatch.setattr(cli, "run_command", run)
+    monkeypatch.setattr(cli, "summarize_interactive_output", first_summary)
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "pytest is installed.")
+    monkeypatch.setattr(cli, "copy_command", copy)
+    result = runner.invoke(
+        cli.app,
+        ["-i"],
+        input=f"check the project manager and list installed packages\nr\n{action}\nexit\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert result.output.count("Next step for this request") == 1
+    assert "uv pip list" in result.stderr.splitlines()
+    assert summaries == ["uv"]
+    assert calls == expected_runs and copies == expected_copies
+
+
+@pytest.mark.parametrize(
+    ("next_command", "reads_only", "options"),
+    [
+        (None, True, {}),
+        ("pwd", True, {}),  # already ran
+        ("ls", False, {}),
+        ("rm old.log", True, {}),  # locally not classified safe
+        ("ls", True, {"clarification": "Which files?"}),
+        ("cat .env", True, {}),
+        ("echo DEMO_PASSWORD=example", True, {}),
+        ("ls\x1b[0m", True, {}),
+    ],
+)
+def test_follow_up_is_not_an_instruction_channel(
+    monkeypatch: pytest.MonkeyPatch,
+    next_command: str | None,
+    reads_only: bool,
+    options: dict[str, str],
+) -> None:
+    _patch_basic_env(monkeypatch)
+    initial = CommandSuggestion(command="pwd", explanation="Show cwd", reads_only=True)
+    extra = CommandSuggestion(
+        command=next_command,
+        explanation="Another step",
+        reads_only=reads_only,
+        clarification=options.get("clarification"),
+    )
+    executed: list[str] = []
+
+    def run(command: str, **kwargs: object) -> ExecutionResult:
+        executed.append(command)
+        return ExecutionResult(returncode=0, stdout="uv pip list", stderr="", combined_output="")
+
+    monkeypatch.setattr(cli, "propose_command", lambda *a, **kw: initial)
+    monkeypatch.setattr(cli, "run_command", run)
+    monkeypatch.setattr(
+        cli, "summarize_interactive_output", lambda *a, **kw: ("Try `uv pip list`.", extra)
+    )
+    result = runner.invoke(cli.app, ["-i", "--yes"], input="show the cwd\nr\nr\nexit\n")
+    assert result.exit_code == 0, result.output
+    assert "No command to copy or run." in result.output
+    assert executed == ["pwd"]
+
+
+@pytest.mark.parametrize(
+    ("status", "flags"),
+    [
+        ({"returncode": 1}, []),
+        ({"timed_out": True}, []),
+        ({"interrupted": True}, []),
+        ({"truncated": True}, []),
+        ({}, ["--raw"]),
+        ({}, ["--dry-run"]),
+    ],
+)
+def test_ineligible_execution_never_requests_next_action(
+    monkeypatch: pytest.MonkeyPatch,
+    status: dict[str, int | bool],
+    flags: list[str],
+) -> None:
+    _patch_basic_env(monkeypatch)
+    initial = CommandSuggestion(command="pwd", explanation="Show cwd", reads_only=True)
+    res = ExecutionResult(returncode=0, stdout="cwd", stderr="", combined_output="cwd").model_copy(
+        update=status
+    )
+    monkeypatch.setattr(cli, "propose_command", lambda *a, **kw: initial)
+    monkeypatch.setattr(cli, "run_command", lambda *a, **kw: res)
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "A diagnostic.")
+    monkeypatch.setattr(
+        cli, "summarize_interactive_output", lambda *a, **kw: pytest.fail("No next action allowed")
+    )
+    result = runner.invoke(cli.app, ["-i", *flags], input="show cwd\nr\nr\nexit\n")
+    assert result.exit_code == 0, result.output
+    assert "No command to copy or run." in result.output
+
+
+def test_one_shot_rejects_credential_request_before_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        "shell_sensei.llm._call_model",
+        lambda *a, **kw: pytest.fail("Credentials should stay local"),
+    )
+    for flags in ([], ["--dry-run"], ["--yes"]):
+        result = runner.invoke(cli.app, [*flags, "inspect DEMO_PASSWORD=example"])
+        assert result.exit_code == 1
+        assert "possible credentials" in result.output
+        assert "DEMO_PASSWORD=example" not in result.output
+
+
+@pytest.mark.parametrize("command", ["echo DEMO_PASSWORD=example", "printf x\x1b[0m"])
+def test_one_shot_withholds_unprintable_or_credential_bearing_proposal(
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: CommandSuggestion(
+            command=command, explanation="Synthetic", reads_only=True
+        ),
+    )
+    monkeypatch.setattr(cli, "run_command", lambda *a, **kw: pytest.fail("Invalid proposal ran"))
+    for flags in ([], ["--dry-run"], ["--yes"]):
+        result = runner.invoke(cli.app, [*flags, "print example"])
+        assert result.exit_code == 1 and "withheld" in result.output
+        assert command not in result.output
+
+
+def test_credential_shaped_model_notes_are_not_printed(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    synthetic = "DEMO_PASSWORD=example"
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: CommandSuggestion(
+            command="pwd",
+            explanation=synthetic,
+            flag_breakdown=[synthetic],
+            reads_only=True,
+        ),
+    )
+    result = runner.invoke(cli.app, ["--dry-run", "--explain", "where am I"])
+    assert result.exit_code == 0
+    assert "pwd" in result.output and synthetic not in result.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+def test_two_step_cli_executes_real_shell_and_consumes_structured_summary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Real entry point + parser + shell + gate; replace only provider transport."""
+    import json
+
+    from shell_sensei import llm
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "local-example.txt").write_text("fixture", encoding="utf-8")
+    monkeypatch.setattr(cli, "load_config", lambda *a, **kw: AppConfig(model="openrouter/mock"))
+    monkeypatch.setattr(cli, "summarize_interactive_output", llm.summarize_interactive_output)
+    first = CommandSuggestion(command="pwd", explanation="Find the directory", reads_only=True)
+    follow = CommandSuggestion(command="ls", explanation="List the entries", reads_only=True)
+    outputs: list[str] = []
+
+    def transport(model: str, messages: list[dict[str, str]]) -> str:
+        payload = json.loads(messages[1]["content"])
+        if "stdout" not in payload:
+            return first.model_dump_json(exclude_none=True)
+        outputs.append(payload["stdout"])
+        if len(outputs) == 1:
+            return json.dumps(
+                {"summary": "Located folder.", "next_command": follow.model_dump(exclude_none=True)}
+            )
+        return "The fixture exists."
+
+    monkeypatch.setattr(llm, "_call_model", transport)
+    result = runner.invoke(
+        cli.app,
+        ["-i"],
+        input="Which directory am I in and which files does it contain?\nr\nr\nr\nexit\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert len(outputs) == 2 and outputs[0].strip() == llm.redact_secrets(str(tmp_path.resolve()))
+    assert outputs[1].strip() == "local-example.txt"
+    assert result.output.count("Next step for this request") == 1
+    assert "No command to copy or run." in result.output
+
+
+def test_unavailable_working_directory_reports_local_error_and_keeps_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    ctx = _sample_ctx().model_copy(update={"cwd": str(tmp_path / "does-not-exist")})
+    monkeypatch.setattr(cli, "detect_context", lambda: ctx)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: CommandSuggestion(
+            command="echo ok", explanation="Print ok", reads_only=True
+        ),
+    )
+    monkeypatch.setattr(
+        cli, "summarize_output", lambda *a, **kw: pytest.fail("Nothing to summarize")
+    )
+    for args, stdin, code in [(["echo ok"], None, 4), (["-i"], "echo ok\nr\nr\nexit\n", 0)]:
+        result = runner.invoke(cli.app, args, input=stdin)
+        assert result.exit_code == code, result.output
+        assert "Check the shell and working directory" in " ".join(result.output.split())
+        if stdin:
+            assert "No command to copy or run." in result.output
+
+
+def test_clarifying_a_follow_up_does_not_reset_its_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_basic_env(monkeypatch)
+    initial = CommandSuggestion(command="pwd", explanation="Find directory", reads_only=True)
+    follow = CommandSuggestion(command="ls", explanation="Show files", reads_only=True)
+    clarification = CommandSuggestion(
+        command=None,
+        explanation="Which folder?",
+        clarification="Which folder?",
+        reads_only=True,
+        revises_previous=True,
+    )
+    revision = CommandSuggestion(command="ls src", explanation="Show src", reads_only=True)
+    proposals = iter([initial, clarification, revision])
+    executed: list[str] = []
+    structured: list[str] = []
+
+    def run(command: str, **kwargs: object) -> ExecutionResult:
+        executed.append(command)
+        return ExecutionResult(returncode=0, stdout="ok", stderr="", combined_output="ok")
+
+    def summarize(prompt: str, res: ExecutionResult, model: str) -> tuple[str, CommandSuggestion]:
+        structured.append(prompt)
+        return "Located directory.", follow
+
+    monkeypatch.setattr(cli, "propose_command", lambda *a, **kw: next(proposals))
+    monkeypatch.setattr(cli, "run_command", run)
+    monkeypatch.setattr(cli, "summarize_interactive_output", summarize)
+    monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "Done.")
+    result = runner.invoke(
+        cli.app, ["-i"], input="find cwd and list files\nr\nchange the folder\nsrc\nr\nr\nexit\n"
+    )
+    assert result.exit_code == 0, result.output
+    assert executed == ["pwd", "ls src"] and structured == ["find cwd and list files"]
+    assert "No command to copy or run" in result.output
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3], ids=["start", "proposal", "review-recheck"])
+def test_lost_cwd_cancels_session_without_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+    fail_at: int,
+) -> None:
+    _patch_basic_env(monkeypatch)
+    calls = 0
+
+    def context() -> Context:
+        nonlocal calls
+        calls += 1
+        if calls >= fail_at:
+            raise FileNotFoundError("synthetic removed cwd")
+        return _sample_ctx()
+
+    monkeypatch.setattr(cli, "detect_context", context)
+    monkeypatch.setattr(
+        cli,
+        "propose_command",
+        lambda *a, **kw: CommandSuggestion(command="pwd", explanation="Show cwd", reads_only=True),
+    )
+    monkeypatch.setattr(cli, "run_command", lambda *a, **kw: pytest.fail("Missing cwd must stop"))
+    result = runner.invoke(cli.app, ["-i"], input="where am i\nr\nexit\n")
+    assert result.exit_code == 4 and isinstance(result.exception, SystemExit)
+    assert "restart Sensei" in " ".join(result.output.split())
+    assert "synthetic removed cwd" not in result.output

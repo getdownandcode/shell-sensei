@@ -84,7 +84,7 @@ def key_setup_hint(model: str, shell: str) -> str:
 
 def _redact_secret(text: str, secret: str) -> str:
     """Mask an API key value if a provider or test exception echoed it."""
-    if len(secret) >= 6 and secret in text:
+    if secret and secret in text:
         return text.replace(secret, "[REDACTED]")
     return text
 
@@ -202,7 +202,14 @@ def _check_model(
 
 
 def _check_environment() -> CheckResult:
-    ctx = detect_context()
+    try:
+        ctx = detect_context()
+    except OSError:
+        return CheckResult(
+            name="environment",
+            status="error",
+            detail="Change to an accessible directory and retry.",
+        )
     tools = ", ".join(ctx.tools) if ctx.tools else "none detected"
     return CheckResult(
         name="environment",
@@ -242,7 +249,10 @@ def format_report(report: DoctorReport) -> str:
     for check in report.checks:
         lines.append(f"[{check.status}] {check.name}: {check.detail}")
     error_count = sum(1 for check in report.checks if check.status == "error")
-    if error_count == 0:
+    warning_count = sum(check.status == "warn" for check in report.checks)
+    if error_count == 0 and warning_count:
+        lines.append(f"doctor: {warning_count} warning(s); see skipped checks above")
+    elif error_count == 0:
         lines.append("doctor: ok")
     else:
         lines.append(f"doctor: found {error_count} error(s) - fix the errors above")

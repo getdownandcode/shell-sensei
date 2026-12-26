@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import io
+import re
+import subprocess
 import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -258,6 +262,59 @@ def test_interactive_presentation_preserves_literal_command_and_order(width: int
     assert "Or type a correction" in output
 
 
+@pytest.mark.parametrize("width", [24, 38, 92, 120])
+def test_long_colored_command_is_exact_on_one_logical_line(width: int) -> None:
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=True, color_system="truecolor", width=width)
+    command = "printf '%s' '" + "pkg[one]  " * 15 + "SENTINEL_END'"
+    print_interactive_plan(
+        CommandSuggestion(command=command, explanation="Print text.", reads_only=True),
+        Verdict(level="caution", reasons=[]),
+        console=console,
+    )
+    output = re.sub(r"\x1b\[[0-9;]*m", "", buf.getvalue())
+    assert output.splitlines().count(command) == 1
+
+
+def test_review_groups_only_repeated_generic_risks() -> None:
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=True, color_system=None, width=100)
+    reasons = [
+        "Contains command substitution",
+        "Command 'if' is not on the safe allowlist",
+        "Command 'then' is not on the safe allowlist",
+        "Command 'if' is not on the safe allowlist",
+        "May write to disk",
+    ]
+    print_interactive_plan(
+        CommandSuggestion(command="example", explanation="Review.", reads_only=False),
+        Verdict(level="caution", reasons=reasons),
+        console=console,
+    )
+    output = buf.getvalue()
+    assert "Contains command substitution" in output and "May write to disk" in output
+    assert "Not on the safe list: if, then" in " ".join(output.split())
+    assert "allowlist" not in output
+
+
+def test_summary_formats_inline_emphasis_but_not_links_or_terminal_controls() -> None:
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=True, color_system="truecolor", width=120)
+    print_answer("Use **uv**. Run `uv pip list`. [red] [link=x] \x1b]8; `unterminated", console)
+    rendered = buf.getvalue()
+    assert "Use uv. Run uv pip list. [red] [link=x] \\x1b]8; `unterminated" in re.sub(
+        r"\x1b\[[0-9;]*m", "", rendered
+    )
+    assert "\x1b]8;" not in rendered
+
+
+def test_narrow_banner_uses_single_line_wordmark() -> None:
+    buf = io.StringIO()
+    print_banner(Console(file=buf, force_terminal=True, color_system=None, width=36))
+    assert len(buf.getvalue().splitlines()) == 1
+    assert "Shell Sensei" in buf.getvalue() and "█" not in buf.getvalue()
+
+
 def test_interactive_dry_run_hides_run_action() -> None:
     buf = io.StringIO()
     console = Console(file=buf, force_terminal=True, color_system=None, width=80)
@@ -272,6 +329,25 @@ def test_redirected_input_uses_plain_prompt(monkeypatch: pytest.MonkeyPatch) -> 
         "builtins.input", lambda prompt: "list files" if prompt == "sensei> " else ""
     )
     assert read_interactive_input() == "list files"
+
+
+def test_submitted_prompt_does_not_repeat_sensitive_text_in_scrollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    entry = "inspect API_KEY=fictional_test_value"
+    rendered = io.StringIO()
+    monkeypatch.setattr("shell_sensei.ui._has_editable_terminal", lambda: True)
+    monkeypatch.setattr(
+        "shell_sensei.ui._build_input_app", lambda *a, **kw: SimpleNamespace(run=lambda: entry)
+    )
+    monkeypatch.setattr("shell_sensei.ui._default_console", Console(file=rendered))
+    assert read_interactive_input() == entry
+    assert (
+        "[input hidden]" in rendered.getvalue()
+        and "fictional_test_value" not in rendered.getvalue()
+    )
 
 
 def test_contextual_placeholder() -> None:
@@ -309,7 +385,10 @@ def test_real_input_exit_keys(key: bytes, error: type[BaseException]) -> None:
             app.run()
 
 
-def test_colored_terminal_mouse_edit_inside_frame() -> None:
+@contextmanager
+def _colored_terminal(
+    program: str, *, width: int = 100
+) -> Iterator[tuple[subprocess.Popen[bytes], int, Callable[[bytes], bytes]]]:
     if sys.platform == "win32":
         pytest.skip("POSIX pseudo-terminal")
 
@@ -318,25 +397,17 @@ def test_colored_terminal_mouse_edit_inside_frame() -> None:
     import pty
     import select
     import struct
-    import subprocess
     import termios
     import time
 
     master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, width, 0, 0))
     with subprocess.Popen(
-        [
-            sys.executable,
-            "-u",
-            "-c",
-            "from shell_sensei.ui import read_interactive_input; "
-            "print('SUBMITTED:'+repr(read_interactive_input())); "
-            "print('NEXT:'+repr(read_interactive_input(active=True)))",
-        ],
+        [sys.executable, "-u", "-c", program],
         stdin=slave,
         stdout=slave,
         stderr=slave,
-        env={**os.environ, "TERM": "xterm-256color"},
+        env={**os.environ, "TERM": "xterm-256color", "COLUMNS": str(width), "FORCE_COLOR": "1"},
     ) as proc:
         os.close(slave)
 
@@ -355,35 +426,79 @@ def test_colored_terminal_mouse_edit_inside_frame() -> None:
             return data
 
         try:
-            initial = read_until(b"Describe what you want to do")
-            assert b"Ask Sensei" in initial
-            assert b"sensei>" not in initial
-            # Mouse capture stays off until there is editable text. Native
-            # two-finger scrollback belongs to the terminal at an idle prompt.
-            assert b"\x1b[?1000h" not in initial
-            assert b"\x1b[?1006h" not in initial
-            os.write(master, b"gti status")
-            editing = read_until(b"gti status")
-            assert b"\x1b[?1000h" in editing
-            assert b"\x1b[?1006h" in editing
-            # Click immediately after the typo; backspace twice and replace it.
-            os.write(master, b"\x1b[<0;6;2M\x1b[<0;6;2m\x7f\x7fit\r")
-            # The next fresh input must release capture, including after
-            # submitting an editable prompt. Scroll gestures are native again.
-            submitted = read_until(b"Choose an action or describe a correction")
-            assert b"SUBMITTED:'git status'" in submitted
-            assert b"\x1b[?1000l" in submitted
-            assert b"\x1b[?1006l" in submitted
-            after_submit = submitted.split(b"SUBMITTED:'git status'", 1)[1]
-            assert b"\x1b[?1000h" not in after_submit
-            assert b"\x1b[?1006h" not in after_submit
-            os.write(master, b"skip\r")
-            assert b"NEXT:'skip'" in read_until(b"NEXT:'skip'")
-            assert proc.wait(timeout=10) == 0
+            yield proc, master, read_until
         finally:
             if proc.poll() is None:
                 proc.kill()
             os.close(master)
+
+
+def test_colored_terminal_mouse_edit_inside_frame() -> None:
+    import os
+
+    program = (
+        "from shell_sensei.ui import read_interactive_input; "
+        "print('SUBMITTED:'+repr(read_interactive_input())); "
+        "print('NEXT:'+repr(read_interactive_input(active=True)))"
+    )
+    with _colored_terminal(program) as (proc, master, read_until):
+        initial = read_until(b"Describe what you want to do")
+        assert b"Ask Sensei" in initial
+        assert b"sensei>" not in initial
+        # Mouse capture stays off until there is editable text. Native
+        # two-finger scrollback belongs to the terminal at an idle prompt.
+        assert b"\x1b[?1000h" not in initial
+        assert b"\x1b[?1006h" not in initial
+        os.write(master, b"gti status")
+        editing = read_until(b"gti status")
+        assert b"\x1b[?1000h" in editing
+        assert b"\x1b[?1006h" in editing
+        # Click immediately after the typo; backspace twice and replace it.
+        os.write(master, b"\x1b[<0;6;2M\x1b[<0;6;2m\x7f\x7fit\r")
+        # The next fresh input must release capture, including after
+        # submitting an editable prompt. Scroll gestures are native again.
+        submitted = read_until(b"Choose an action or describe a correction")
+        assert b"SUBMITTED:'git status'" in submitted
+        assert b"\x1b[?1000l" in submitted
+        assert b"\x1b[?1006l" in submitted
+        after_submit = submitted.split(b"SUBMITTED:'git status'", 1)[1]
+        assert b"\x1b[?1000h" not in after_submit
+        assert b"\x1b[?1006h" not in after_submit
+        os.write(master, b"skip\r")
+        assert b"NEXT:'skip'" in read_until(b"NEXT:'skip'")
+        assert proc.wait(timeout=10) == 0
+
+
+def test_narrow_cli_shows_full_command_before_and_during_fresh_approval() -> None:
+    """Drive the actual bare CLI with a harmless real printf; only the model is offline."""
+    import os
+
+    payload = "long-preview-" * 10 + "SENTINEL_END"
+    command = f"printf %s {payload}"
+    program = f"""
+from shell_sensei import cli
+from shell_sensei.models import AppConfig, CommandSuggestion
+cli.load_config = lambda *a, **kw: AppConfig(model="openai/mock")
+cli.propose_command = lambda *a, **kw: CommandSuggestion(
+    command={command!r}, explanation="Print the test marker.", reads_only=True)
+cli.summarize_output = lambda *a, **kw: "Observed **all** of the text."
+cli.summarize_interactive_output = lambda *a, **kw: ("Observed **all** of the text.", None)
+cli.main()
+"""
+    with _colored_terminal(program, width=48) as (proc, master, read_until):
+        read_until(b"Describe what")
+        os.write(master, b"print a marker\r")
+        proposed = read_until(b"Choose an action")
+        assert command.encode() in proposed
+        os.write(master, b"r\r")
+        approval = read_until(b"Type y to approve")
+        assert command.encode() in approval
+        assert b"Observed" not in approval
+        os.write(master, b"y\r")
+        result = read_until(b"Describe what")
+        assert payload.encode() in result and b"Observed" in result and b"**" not in result
+        os.write(master, b"exit\r")
+        assert proc.wait(timeout=10) == 0
 
 
 def test_confirmation_fails_closed_if_terminal_input_cannot_be_flushed(

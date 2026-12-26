@@ -122,9 +122,42 @@ VERSION_SAFE_TOOLS: frozenset[str] = frozenset(
 
 FIND_DANGEROUS_FLAGS: frozenset[str] = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
 
-GIT_BRANCH_MUTATING_FLAGS: frozenset[str] = frozenset(
-    {"-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"}
+GIT_BRANCH_LISTING_FLAGS: frozenset[str] = frozenset(
+    {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l", "--list", "--show-current"}
 )
+
+# These otherwise read-oriented utilities have options that open a file for writing.
+OUTPUT_FILE_OPTIONS: dict[str, frozenset[str]] = {
+    "sort": frozenset({"-o", "--output"}),
+    "git": frozenset({"--output"}),
+    "find": frozenset({"-fprint", "-fprint0", "-fprintf", "-fls"}),
+    "pip": frozenset({"--log"}),
+    "pip3": frozenset({"--log"}),
+}
+
+# uniq accepts an optional second positional filename as an output target.
+UNIQ_VALUE_OPTIONS: frozenset[str] = frozenset({"-f", "-s", "-w"})
+UNIQ_LONG_VALUE_OPTIONS: frozenset[str] = frozenset(
+    {"--skip-fields", "--skip-chars", "--check-chars"}
+)
+UNIQ_FLAG_OPTIONS: frozenset[str] = frozenset(
+    {
+        "--all-repeated",
+        "--group",
+        "--count",
+        "--repeated",
+        "--ignore-case",
+        "--unique",
+        "--zero-terminated",
+        "--help",
+        "--version",
+    }
+)
+UNIQ_SHORT_FLAGS: frozenset[str] = frozenset("cdiuDz")
+SORT_SHORT_OUTPUT_OPTION = re.compile(r"^-[bdfghinMRruVzcsC]*o(.*)$")
+
+# Only recognize unquoted, standalone shell grammar in command position.
+_CONDITIONAL_PREFIX = re.compile(r"^(?:(?:if|then|elif|else)(?:\s+|$))+")
 
 IP_MUTATING_ACTIONS: frozenset[str] = frozenset({"add", "del", "delete", "set", "flush", "change"})
 
@@ -297,6 +330,12 @@ FORK_BOMB_PATTERNS: tuple[str, ...] = (":(){", "%0|%0")
 
 # Bare env dumps may print secrets; always treated as sensitive.
 SENSITIVE_ENV_COMMANDS: frozenset[str] = frozenset({"env", "printenv"})
+
+# Unfiltered Docker inspection includes Config.Env. These scalar fields do not.
+DOCKER_INSPECT_PUBLIC_FORMATS: frozenset[str] = frozenset(
+    {"{{.Id}}", "{{.Name}}", "{{.State.Status}}", "{{.State.Running}}", "{{.State.ExitCode}}"}
+)
+
 
 # Substrings (matched case-insensitively against command tokens) marking paths
 # whose contents are likely secrets. Any command touching one is at least
@@ -571,27 +610,55 @@ def _strip_sudo(tokens: list[str]) -> tuple[list[str], bool]:
     return tokens[idx:], True
 
 
+def _segment_words(raw: str, posix_mode: bool) -> tuple[list[str], bool, bool]:
+    """Keep conditional grammar separate from executable words; parse each segment once."""
+    prefix = _CONDITIONAL_PREFIX.match(raw) if posix_mode else None
+    conditional = prefix is not None or (posix_mode and raw == "fi")
+    if prefix:
+        raw = raw[prefix.end() :]
+    if conditional and raw == "fi":
+        raw = ""
+    try:
+        return shlex.split(raw, posix=posix_mode), conditional, False
+    except ValueError:
+        return raw.split(), conditional, True
+
+
 def touches_sensitive_data(command: str, ctx: Context) -> bool:
-    """Return True if the command reads likely-secret paths or dumps the environment."""
-    segments = _scan_command(command.strip()).segments
-    posix_mode = ctx.shell.lower() not in ("powershell", "cmd")
-    return _touches_sensitive_data(command, segments, posix_mode)
+    """Use the same sensitive-data decision as execution, including nested substitutions."""
+    return classify(command, ctx).touches_sensitive_data
 
 
-def _touches_sensitive_data(command: str, segments: list[_Segment], posix_mode: bool) -> bool:
-    """Check sensitive markers in the original text and already scanned segments."""
+def _sensitive_docker_inspection(tokens: list[str]) -> bool:
+    """Keep raw inspection JSON local; recognize only explicitly bounded field selection."""
+    if not tokens or _base_command_name(tokens[0]) != "docker" or "inspect" not in tokens[1:]:
+        return False
+    args = tokens[tokens.index("inspect", 1) + 1 :]
+    if len(args) >= 2 and args[0] in {"-f", "--format"}:
+        template, targets = args[1], args[2:]
+    elif args and args[0].startswith("--format="):
+        template, targets = args[0][len("--format=") :], args[1:]
+    else:
+        return True
+    return not (
+        template.strip("\"'") in DOCKER_INSPECT_PUBLIC_FORMATS
+        and targets
+        and all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]*", name) for name in targets)
+    )
+
+
+def _touches_sensitive_data(command: str, words: list[tuple[list[str], bool, bool]]) -> bool:
+    """Check sensitive markers in the original text and the already parsed segments."""
     lowered_raw = command.lower()
     if any(marker in lowered_raw for marker in SENSITIVE_PATH_MARKERS):
         return True
-    for seg in segments:
-        try:
-            tokens = shlex.split(seg.raw, posix=posix_mode)
-        except ValueError:
-            tokens = seg.raw.split()
+    for tokens, _, _ in words:
         if not tokens:
             continue
         unwrapped, _had_sudo = _strip_sudo(tokens)
         if unwrapped and _base_command_name(unwrapped[0]) in SENSITIVE_ENV_COMMANDS:
+            return True
+        if _sensitive_docker_inspection(unwrapped):
             return True
         lowered_tokens = " ".join(t.lower().strip("\"'") for t in tokens)
         if any(marker in lowered_tokens for marker in SENSITIVE_PATH_MARKERS):
@@ -755,12 +822,17 @@ def _classify_git(tokens: list[str]) -> Verdict:
         return Verdict(level="caution", reasons=["git clean permanently removes untracked files"])
 
     if sub == "branch":
-        if any(flag in GIT_BRANCH_MUTATING_FLAGS for flag in args[1:]):
-            return Verdict(level="caution", reasons=["Mutating git branch operation"])
-        return Verdict(level="safe", reasons=["Read-only git branch listing"])
+        options = args[1:]
+        listing = "-l" in options or "--list" in options
+        if all(
+            arg in GIT_BRANCH_LISTING_FLAGS or (listing and not arg.startswith("-"))
+            for arg in options
+        ):
+            return Verdict(level="safe", reasons=["Read-only git branch listing"])
+        return Verdict(level="caution", reasons=["May create or modify a git branch"])
 
     if sub == "remote":
-        if len(args) >= 2 and args[1] in ("-v", "--verbose"):
+        if args[1:] in (["-v"], ["--verbose"]):
             return Verdict(level="safe", reasons=["Read-only git remote -v"])
         return Verdict(level="caution", reasons=["Non-read-only git remote operation"])
 
@@ -798,6 +870,7 @@ def _classify_ip(tokens: list[str]) -> Verdict:
 
 
 def _classify_find(tokens: list[str], ctx: Context) -> Verdict:
+    caution: str | None = None
     for idx, tok in enumerate(tokens[1:], start=1):
         if tok.lower() in FIND_DANGEROUS_FLAGS:
             if tok.lower() in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -813,7 +886,9 @@ def _classify_find(tokens: list[str], ctx: Context) -> Verdict:
                             level="blocked",
                             reasons=["Blocked command executed via find", *inner.reasons],
                         )
-            return Verdict(level="caution", reasons=[f"find uses {tok}"])
+            caution = caution or f"find uses {tok}"
+    if caution:
+        return Verdict(level="caution", reasons=[caution])
     return Verdict(level="safe", reasons=["Read-only find query"])
 
 
@@ -978,6 +1053,12 @@ def _classify_allowlisted_segment(
             reasons=[*reasons, f"Version check for {cmd}"],
         )
 
+    if cmd in {"python", "python3"} and unwrapped[1:] == ["-m", "pip", "list"]:
+        return Verdict(
+            level="caution",
+            reasons=[*reasons, "Lists packages through Python; local modules can affect execution"],
+        )
+
     if cmd == "find":
         return _apply_sudo_prefix(_classify_find(unwrapped, ctx), reasons, min_level)
 
@@ -1017,6 +1098,76 @@ def _classify_allowlisted_segment(
     )
 
 
+def _uniq_output_target(args: list[str]) -> tuple[str | None, bool]:
+    """Read the input/output operands without mistaking option values for filenames."""
+    operands: list[str] = []
+    index = 0
+    options = True
+    uncertain = False
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if options and arg == "--":
+            options = False
+        elif options and arg.startswith("--"):
+            flag, separator, _ = arg.partition("=")
+            if flag in UNIQ_LONG_VALUE_OPTIONS:
+                if not separator:
+                    index += 1
+            elif flag not in UNIQ_FLAG_OPTIONS:
+                uncertain = True
+        elif options and arg.startswith("-") and arg != "-":
+            for position, flag in enumerate(arg[1:], 1):
+                if f"-{flag}" in UNIQ_VALUE_OPTIONS:
+                    if position == len(arg) - 1:
+                        index += 1
+                    break
+                if flag not in UNIQ_SHORT_FLAGS:
+                    uncertain = True
+        else:
+            operands.append(arg)
+    return (operands[1] if len(operands) >= 2 else None), uncertain
+
+
+def _output_target_verdict(cmd: str, target: str) -> Verdict | None:
+    """Apply the same protected-destination rule as ordinary redirections."""
+    if _normalize_write_target(target) not in SAFE_WRITE_SINKS and _is_system_write_target(target):
+        return Verdict(level="blocked", reasons=[f"Blocked {cmd} writing to a system path"])
+    return None
+
+
+def _output_option_verdict(cmd: str, args: list[str]) -> Verdict | None:
+    """Account for explicit output files just as we do for shell redirection."""
+    if cmd == "uniq":
+        target, uncertain = _uniq_output_target(args)
+        if target is not None:
+            return _output_target_verdict(cmd, target) or Verdict(
+                level="caution", reasons=["uniq may write an output file"]
+            )
+        if uncertain:
+            return Verdict(level="caution", reasons=["Unrecognized uniq options"])
+        return None
+
+    options = OUTPUT_FILE_OPTIONS.get(cmd)
+    if not options:
+        return None
+    writes = False
+    for index, arg in enumerate(args):
+        if arg == "--":
+            break
+        flag, separator, value = arg.partition("=")
+        if flag in options:
+            target = value if separator else (args[index + 1] if index + 1 < len(args) else "")
+        elif cmd == "sort" and (match := SORT_SHORT_OUTPUT_OPTION.fullmatch(arg)):
+            target = match[1] or (args[index + 1] if index + 1 < len(args) else "")
+        else:
+            continue
+        writes = True
+        if (blocked := _output_target_verdict(cmd, target)) is not None:
+            return blocked
+    return Verdict(level="caution", reasons=[f"{cmd} may write an output file"]) if writes else None
+
+
 def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
     if not tokens:
         return Verdict(level="caution", reasons=["Empty command segment"])
@@ -1034,6 +1185,17 @@ def _classify_segment(tokens: list[str], ctx: Context) -> Verdict:
         verdict = _classify_inline_segment(cmd, unwrapped, ctx, reasons)
     if verdict is None:
         verdict = _classify_allowlisted_segment(cmd, unwrapped, ctx, reasons, min_level)
+    if verdict.level != "blocked":
+        output = _output_option_verdict(cmd, unwrapped[1:])
+        if output and _LEVEL_RANK[output.level] >= _LEVEL_RANK[verdict.level]:
+            return _apply_sudo_prefix(output, reasons, min_level)
+        if (
+            verdict.level == "safe"
+            and ctx.shell.lower() not in ("powershell", "cmd")
+            and unwrapped[0] != cmd
+            and unwrapped[0] not in {f"/bin/{cmd}", f"/usr/bin/{cmd}"}
+        ):
+            return Verdict(level="caution", reasons=["Executable is not a standard command name"])
     return verdict
 
 
@@ -1049,7 +1211,8 @@ def classify(command: str, ctx: Context) -> Verdict:
     scan = _scan_command(stripped)
     segments = scan.segments
     posix_mode = ctx.shell.lower() not in ("powershell", "cmd")
-    sensitive = _touches_sensitive_data(stripped, segments, posix_mode)
+    words = [_segment_words(seg.raw, posix_mode) for seg in segments]
+    sensitive = _touches_sensitive_data(stripped, words)
     scan_reasons = scan.reasons
     overall_level = scan.min_level
     if overall_level == "blocked":
@@ -1074,6 +1237,7 @@ def classify(command: str, ctx: Context) -> Verdict:
     for inner in scan.substitution_inners:
         if inner.strip():
             inner_verdict = classify(inner, ctx)
+            sensitive = sensitive or inner_verdict.touches_sensitive_data
             if inner_verdict.level == "blocked":
                 return Verdict(
                     level="blocked",
@@ -1099,17 +1263,21 @@ def classify(command: str, ctx: Context) -> Verdict:
     pipeline_downloader = False
     pipeline_decoder = False
 
-    for seg in segments:
+    conditional = any(is_conditional for _, is_conditional, _ in words)
+    if conditional:
+        overall_level = _worst_level(overall_level, "caution")
+        all_reasons.append("Uses a shell conditional; review the branches")
+    for seg, (tokens, is_conditional, parse_failed) in zip(segments, words, strict=True):
         if not seg.via_pipe_from_prev:
             pipeline_downloader = False
             pipeline_decoder = False
-        try:
-            tokens = shlex.split(seg.raw, posix=posix_mode)
-        except ValueError:
+        if parse_failed:
             overall_level = _worst_level(overall_level, "caution")
             all_reasons.append("Could not parse segment with shlex")
             continue
 
+        if is_conditional and not tokens:
+            continue
         unwrapped, _ = _strip_sudo(tokens)
         base_cmd = _base_command_name(unwrapped[0]) if unwrapped else ""
 
@@ -1132,7 +1300,11 @@ def classify(command: str, ctx: Context) -> Verdict:
 
         seg_verdict = _classify_segment(tokens, ctx)
         overall_level = _worst_level(overall_level, seg_verdict.level)
-        all_reasons.extend(seg_verdict.reasons)
+        # The conditional itself already requires review. Do not describe syntax
+        # tokens as unknown programs or list harmless operations in every branch.
+        simple_test = tokens and tokens[0] in {"[", "[[", "test"}
+        if not conditional or (seg_verdict.level != "safe" and not simple_test):
+            all_reasons.extend(seg_verdict.reasons)
 
     if sensitive:
         overall_level = _worst_level(overall_level, "caution")

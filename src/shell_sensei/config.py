@@ -7,9 +7,11 @@ environment variables (first provider found wins), then no model at all.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -139,16 +141,31 @@ def save_config(config: AppConfig, path: Path | None = None) -> Path:
             "Set one with: sensei config --model <provider/model>"
         )
     target = path if path is not None else config_path()
+    # JSON and TOML basic strings both escape ASCII controls, except that
+    # JSON permits a raw DEL. Keep real Unicode (not UTF-16 surrogate pairs).
+    quoted_model = json.dumps(config.model, ensure_ascii=False).replace("\x7f", r"\u007f")
     content = (
         "# shell-sensei config. API keys belong in environment variables, never here.\n"
-        f"model = {json.dumps(config.model)}\n"
+        f"model = {quoted_model}\n"
     )
+    staged: Path | None = None
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent, prefix=".config-", delete=False
+        ) as temp:
+            staged = Path(temp.name)
+            temp.write(content)
+        # Readers see either the old config or the complete new one.
+        os.replace(staged, target)
+        staged = None
     except OSError as exc:
         reason = exc.strerror or type(exc).__name__
         raise ConfigError(f"Could not write config file '{target}': {reason}.") from exc
+    finally:
+        if staged is not None:
+            with contextlib.suppress(OSError):
+                staged.unlink(missing_ok=True)
     return target
 
 

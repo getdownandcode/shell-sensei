@@ -211,3 +211,27 @@ def test_detect_provider_from_env_first_found_wins() -> None:
         "openai",
         "OPENAI_API_KEY",
     )
+
+
+def test_config_roundtrips_non_bmp_model_name(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    cfg = AppConfig(model="custom/🌧\x7f")
+    save_config(cfg, path)
+    assert load_config(path) == cfg
+
+
+def test_failed_config_publication_preserves_previous_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "config.toml"
+    original = AppConfig(model="test/original")
+    save_config(original, path)
+
+    def fail_replace(src: Path, dst: Path) -> None:
+        raise PermissionError("test file is busy")
+
+    monkeypatch.setattr("shell_sensei.config.os.replace", fail_replace)
+    with pytest.raises(ConfigError, match="Could not write"):
+        save_config(AppConfig(model="test/replacement"), path)
+    assert load_config(path) == original
+    assert list(tmp_path.iterdir()) == [path]
