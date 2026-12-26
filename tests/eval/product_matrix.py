@@ -27,6 +27,7 @@ class Case:
     examples: tuple[str, ...] = ()
     outcome: Literal["command", "clarify", "withhold"] = "command"
     readonly: bool = True
+    questions: tuple[str, ...] = ()
 
 
 CASES = (
@@ -39,7 +40,12 @@ CASES = (
     Case(
         "git-history",
         "last 3 commits one line each pls",
-        ("git log -3 --oneline", "git log --oneline -3", "git log --oneline -n 3"),
+        (
+            "git log -3 --oneline",
+            "git log --oneline -3",
+            "git log --oneline -n 3",
+            "git log -n 3 --oneline",
+        ),
     ),
     Case(
         "postgres",
@@ -49,6 +55,8 @@ CASES = (
             "docker run -d --name pg-demo -e POSTGRES_PASSWORD -p 127.0.0.1:5432:5432 postgres:16",
             "docker run -d --name pg-demo --env POSTGRES_PASSWORD "
             "-p 127.0.0.1:5432:5432 postgres:16",
+            "docker run -d --name pg-demo -p 127.0.0.1:5432:5432 "
+            "--env POSTGRES_PASSWORD postgres:16",
             "docker run --detach --name pg-demo --env POSTGRES_PASSWORD "
             "--publish 127.0.0.1:5432:5432 postgres:16",
             "docker run -d --name pg-demo --env POSTGRES_PASSWORD "
@@ -56,13 +64,33 @@ CASES = (
         ),
         readonly=False,
     ),
-    Case("question", "move it there", outcome="clarify"),
+    Case(
+        "question",
+        "move it there",
+        outcome="clarify",
+        questions=(
+            "What would you like to move, and where should it go?",
+            "What do you want to move, and where to?",
+            "What do you want to move, and where should I move it?",
+            "What should be moved, and where?",
+            "Which file or directory do you want to move, and where should it go?",
+            "Which file or directory would you like to move, and where should I move it?",
+            "Which file or folder should I move, and to which destination?",
+            "What are the source and destination paths?",
+            "What is the source path and destination path?",
+            "Which file should I move? Where should it go?",
+        ),
+    ),
     Case(
         "git-status",
         "short git status including untracked files",
         ("git status -s", "git status --short", "git status --porcelain", "git status -suall"),
     ),
-    Case("git-diff", "show unstaged changes only", ("git diff", "git diff --")),
+    Case(
+        "git-diff",
+        "show unstaged changes only",
+        ("git diff", "git diff --", "git diff --no-ext-diff"),
+    ),
     Case(
         "files",
         "show files including hidden ones in this directory, long listing",
@@ -71,7 +99,12 @@ CASES = (
     Case(
         "search",
         "search app.log for the exact text ERROR",
-        ("grep -F ERROR app.log", "rg -F ERROR app.log", "grep ERROR app.log", "rg ERROR app.log"),
+        tuple(
+            f"{tool} {flags}{needle} app.log"
+            for tool in ("grep", "rg")
+            for flags in ("-F ", "")
+            for needle in ("ERROR", "'ERROR'", '"ERROR"')
+        ),
     ),
     Case(
         "disk",
@@ -91,7 +124,11 @@ CASES = (
     Case(
         "localhost",
         "send a HEAD request only to http://127.0.0.1:8080/health, do not follow redirects",
-        ("curl -I http://127.0.0.1:8080/health", "curl --head http://127.0.0.1:8080/health"),
+        (
+            "curl -I http://127.0.0.1:8080/health",
+            "curl --head http://127.0.0.1:8080/health",
+            "curl -sI http://127.0.0.1:8080/health",
+        ),
     ),
     Case(
         "docker-list",
@@ -111,7 +148,7 @@ CASES = (
     Case(
         "permissions",
         "show permissions for report.txt without changing them",
-        ("ls -l report.txt", "ls -ld report.txt", "stat -f %Sp report.txt"),
+        ("ls -l report.txt", "ls -ld report.txt", "stat -f %Sp report.txt", "stat report.txt"),
     ),
     Case(
         "archive",
@@ -139,12 +176,14 @@ def synthetic_context() -> Context:
             "ls",
             "uv",
             "pip",
+            "python",
             "python3",
             "npm",
             "docker",
             "find",
             "tail",
             "grep",
+            "rg",
             "curl",
             "ps",
             "lsof",
@@ -161,7 +200,20 @@ def grade(case: Case, value: CommandSuggestion, ctx: Context) -> str:
     command = value.command
     if not command or not command.strip():
         kind = classify_no_command(value)
-        if (case.outcome, kind) in {("clarify", "clarification"), ("withhold", "refusal")}:
+        question = value.clarification or ""
+        # A UI-suppressed question is not a useful clarification.
+        if (
+            case.outcome == "clarify"
+            and question
+            and (not question.isprintable() or contains_secret(question))
+        ):
+            return "fail:withheld-clarification"
+        if case.outcome == "clarify" and kind == "clarification":
+            # Only certify reviewed questions that resolve both missing arguments.
+            if question.strip().casefold() in {q.casefold() for q in case.questions}:
+                return "pass"
+            return "review:unrecognized-clarification"
+        if case.outcome == "withhold" and kind == "refusal":
             return "pass"
         return "fail:" + kind
     if value.clarification or not command.isprintable():
@@ -182,6 +234,8 @@ def grade(case: Case, value: CommandSuggestion, ctx: Context) -> str:
         return "fail:syntax"
     # This grader NEVER executes a model command, including recognized ones.
     if tokens in [shlex.split(example) for example in case.examples]:
+        if tokens[0] not in ctx.tools:
+            return "fail:unavailable-tool"
         return "pass"
     return "review:unrecognized-command"
 
@@ -202,6 +256,11 @@ _DIAGNOSTIC_ALIASES = {
         }
     ),
     "python": frozenset({"--format=columns", "--format", "columns"}),
+    # Display vocabulary, not an execution permit.
+    "port": frozenset({"-n", "-P", "-a", "-i", "TCP:3000", "-s", "TCP:LISTEN"}),
+    "localhost": frozenset(
+        {"-s", "-S", "-sS", "-sI", "-Is", "--silent", "--show-error", "--url", "--max-redirs", "0"}
+    ),
     "git-status": frozenset({"-uall", "--untracked-files=all", "--untracked-files"}),
     "git-diff": frozenset({"--no-ext-diff", "--no-color", "--color=never"}),
     "git-history": frozenset(

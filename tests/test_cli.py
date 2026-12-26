@@ -3291,3 +3291,29 @@ def test_lost_cwd_cancels_session_without_traceback(
     assert result.exit_code == 4 and isinstance(result.exception, SystemExit)
     assert "restart Sensei" in " ".join(result.output.split())
     assert "synthetic removed cwd" not in result.output
+
+
+@pytest.mark.parametrize("via", ["flag", "save", "interactive-config"])
+def test_cli_rejects_credentials_as_model_without_echo_or_provider_call(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, via: str
+) -> None:
+    secret = "SYNTHETIC_MODEL_INPUT_ONLY_4678"
+    monkeypatch.setenv("OPENROUTER_API_KEY", secret)
+    target = tmp_path / "invalid-model.toml"
+    monkeypatch.setattr(cli, "config_path", lambda: target)
+    monkeypatch.setattr(
+        cli, "propose_command", lambda *a, **kw: pytest.fail("Invalid model reached provider")
+    )
+    monkeypatch.setattr(
+        cli, "save_config", lambda *a, **kw: pytest.fail("Credential model reached save")
+    )
+    if via == "flag":
+        result = runner.invoke(cli.app, ["--model", secret, "show files"])
+    elif via == "save":
+        result = runner.invoke(cli.app, ["config", "--model", secret])
+    else:
+        result = runner.invoke(cli.app, ["config"], input=secret + "\n")
+    assert result.exit_code == 1
+    assert secret not in result.output
+    assert "Invalid model name" in result.output
+    assert not target.exists()

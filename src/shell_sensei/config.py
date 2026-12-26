@@ -18,9 +18,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 import platformdirs
-from pydantic import ValidationError
 
-from shell_sensei.models import AppConfig
+from shell_sensei.models import AppConfig, validate_model_name
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -30,14 +29,14 @@ else:
 ModelSource = Literal["flag", "config", "env"]
 
 # Suggested model per provider, used only when auto-detecting from env vars.
-# Each id was verified on 2026-12-12 against the bundled model map of the
-# installed litellm (1.112.2) via ``litellm.get_model_info`` returning
-# ``mode="chat"``; no live calls were made (no keys in the audit environment).
+# Model IDs checked against LiteLLM 1.112.2's bundled chat-model map.
+# Gemini and Groq were additionally verified with synthetic live requests
+# during the December 2026 product regression work.
 SUGGESTED_MODELS: dict[str, str] = {
-    "gemini": "gemini/gemini-2.5-flash",
+    "gemini": "gemini/gemini-3.5-flash-lite",
     "openai": "openai/gpt-4o-mini",
     "anthropic": "anthropic/claude-haiku-4-5",
-    "groq": "groq/openai/gpt-oss-20b",
+    "groq": "groq/openai/gpt-oss-120b",
 }
 
 # Known provider -> API-key environment variable names (in preference order).
@@ -125,12 +124,15 @@ def load_config(path: Path | None = None) -> AppConfig:
         ) from exc
 
     try:
-        return AppConfig.model_validate(data)
-    except ValidationError as exc:
-        fields = ", ".join(
-            ".".join(str(part) for part in err["loc"]) or "root" for err in exc.errors()
-        )
-        raise ConfigError(f"Invalid configuration in '{target}' (check: {fields}).") from exc
+        config = AppConfig.model_validate(data)
+        if config.model is not None:
+            validate_model_name(config.model, environ=os.environ)
+        return config
+    except ValueError as exc:
+        raise ConfigError(
+            f"Invalid configuration in '{target}' (check: model). "
+            "Use a model ID; API keys belong in environment variables."
+        ) from exc
 
 
 def save_config(config: AppConfig, path: Path | None = None) -> Path:
@@ -140,10 +142,13 @@ def save_config(config: AppConfig, path: Path | None = None) -> Path:
             "Cannot save config without a model. "
             "Set one with: sensei config --model <provider/model>"
         )
+    try:
+        model = validate_model_name(config.model, environ=os.environ)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     target = path if path is not None else config_path()
-    # JSON and TOML basic strings both escape ASCII controls, except that
-    # JSON permits a raw DEL. Keep real Unicode (not UTF-16 surrogate pairs).
-    quoted_model = json.dumps(config.model, ensure_ascii=False).replace("\x7f", r"\u007f")
+    # JSON escapes quotes and backslashes; keep real Unicode for TOML.
+    quoted_model = json.dumps(model, ensure_ascii=False)
     content = (
         "# shell-sensei config. API keys belong in environment variables, never here.\n"
         f"model = {quoted_model}\n"
@@ -196,21 +201,19 @@ def resolve_model(
 ) -> ResolvedModel | None:
     """Resolve the active model: flag > saved config > env auto-detection > None.
 
-    Raises ValueError for an explicitly blank flag value. Returns None when no
+    Raises ValueError for an invalid or credential-bearing model. Returns None when no
     source provides a model; callers must not fall back to a hard-coded default.
     """
+    effective = os.environ if environ is None else environ
     if flag_model is not None:
-        resolved = flag_model.strip()
-        if not resolved:
-            raise ValueError("Model name must not be empty")
+        resolved = validate_model_name(flag_model, environ=effective)
         return ResolvedModel(model=resolved, source="flag", provider=provider_of(resolved))
 
-    if config is not None and config.model:
-        return ResolvedModel(
-            model=config.model, source="config", provider=provider_of(config.model)
-        )
+    if config is not None and config.model is not None:
+        resolved = validate_model_name(config.model, environ=effective)
+        return ResolvedModel(model=resolved, source="config", provider=provider_of(resolved))
 
-    detected = detect_provider_from_env(environ)
+    detected = detect_provider_from_env(effective)
     if detected is not None:
         provider, env_var = detected
         return ResolvedModel(

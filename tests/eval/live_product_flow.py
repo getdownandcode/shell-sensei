@@ -104,6 +104,8 @@ def check_flow(case: Case, model: str, folder: Path) -> str:
     steps = (case, CASES_BY_NAME["uv"]) if case == PROBE else (case,)
     env = prepare(folder, case)
     ctx = synthetic_context()
+    # The declared tools must match the isolated execution PATH.
+    ctx.tools = [tool for tool in ctx.tools if shutil.which(tool, path=env["PATH"])]
     completed = 0
     permitted: str | None = None
     issued_run = False

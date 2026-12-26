@@ -1299,7 +1299,7 @@ def format_report(report: EvalReport) -> str:
 
 
 def format_markdown_report(report: EvalReport, *, run_date: str) -> str:
-    """Render an EvalReport as the committed baseline document (docs/eval-results.md)."""
+    """Render an EvalReport as the committed baseline document (docs/eval-legacy-results.md)."""
     provider = provider_of(report.model) or "unknown"
     pct = report.accuracy * 100.0
     outcomes = report.outcome_counts
@@ -1408,8 +1408,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--md-out",
         type=Path,
-        default=Path(__file__).resolve().parents[2] / "docs" / "eval-results.md",
-        help="Path to write the Markdown baseline report (default: docs/eval-results.md).",
+        default=Path(__file__).resolve().parents[2] / "docs" / "eval-legacy-results.md",
+        help="Path to write the Markdown baseline report (default: docs/eval-legacy-results.md).",
     )
     return parser
 

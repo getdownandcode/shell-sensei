@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 RiskLevel = Literal["safe", "caution", "blocked"]
 NoCommandKind = Literal["clarification", "refusal", "no_command"]
@@ -116,6 +117,60 @@ class ExecutionResult(BaseModel):
     truncated: bool = False
 
 
+# Model IDs may be long, pinned identifiers. Unlike shell/output redaction,
+# validation here matches only recognisable credentials and never guesses
+# credentials from arbitrary long strings or punctuation.
+_MODEL_SECRET_RE = re.compile(
+    r"(?i)(?:"
+    r"(?<![a-z0-9_-])(?:sk-|gsk_|hf_|nvapi-|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_-]{10,}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bAIza[a-z0-9_-]{20,}"
+    r"|\beyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}"
+    r"|\bBearer\s+\S+"
+    r"|\b(?:api[_-]?key|access[_-]?token|token|password|passwd|secret|authorization)\s*[=:]"
+    r"|\b[a-z][a-z0-9+.-]*://[^/\s?#]+@"
+    r")"
+)
+_MODEL_SECRET_ENV_MARKERS = (
+    "API_KEY",
+    "APIKEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "ACCESS_KEY",
+)
+
+
+def validate_model_name(value: str, *, environ: Mapping[str, str] | None = None) -> str:
+    """Normalize a printable, non-secret model ID without network/provider assumptions."""
+    message = "Invalid model name; use a model ID and keep API keys in environment variables."
+    # Check before trimming, so leading/trailing terminal controls cannot be hidden.
+    if not isinstance(value, str) or (value and not value.isprintable()):
+        raise ValueError(message)
+    model = value.strip()
+    if not model:
+        raise ValueError("Model name must not be empty")
+    if _MODEL_SECRET_RE.search(model):
+        raise ValueError(message)
+    if environ is not None:
+        for name, value_in_env in environ.items():
+            upper_name = name.upper()
+            if not (
+                upper_name.endswith("_KEY")
+                or any(marker in upper_name for marker in _MODEL_SECRET_ENV_MARKERS)
+            ):
+                continue
+            secret = value_in_env.strip()
+            if not secret:
+                continue
+            # Short fixture values must not falsely classify normal model names;
+            # an exact match is always suspect, including a short key.
+            if model == secret or (len(secret) >= 6 and secret in model):
+                raise ValueError(message)
+    return model
+
+
 class AppConfig(BaseModel):
     """Non-secret configuration persisted to TOML; API keys stay in environment variables.
 
@@ -123,6 +178,7 @@ class AppConfig(BaseModel):
     selected yet; resolution then falls back to env-var auto-detection.
     """
 
+    model_config = ConfigDict(hide_input_in_errors=True)
     model: str | None = None
 
     @field_validator("model", mode="before")
@@ -130,9 +186,4 @@ class AppConfig(BaseModel):
     def _validate_model(cls, value: Any) -> Any:
         if value is None:
             return None
-        if isinstance(value, str):
-            stripped = value.strip()
-            if not stripped:
-                raise ValueError("model must not be empty")
-            return stripped
-        return value
+        return validate_model_name(value)

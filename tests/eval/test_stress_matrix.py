@@ -202,6 +202,57 @@ def test_vetted_fixture_command_output(
         assert not (root / "should-not-exist").exists()
 
 
+@pytest.mark.parametrize(
+    ("name", "literal"),
+    [
+        ("space-path", 'grep -c "NEEDS REVIEW" "Q4 Results.txt"'),
+        ("same-lines", 'comm -12 "left sorted.txt" "right sorted.txt"|head -n 5'),
+        ("hash-pair", 'shasum -a 256 "Q4 Results.txt" "Q4 copy.txt"'),
+    ],
+)
+def test_plain_quote_and_spacing_variants_against_real_fixture(
+    name: str, literal: str, tmp_path: Path
+) -> None:
+    case = next(c for c in matrix.CASES if c.name == name)
+    assert literal not in case.examples
+    assert matrix.grade(case, _candidate(literal), matrix.context()) == ("pass", "pass")
+    if os.name != "posix":
+        pytest.skip("POSIX shell fixture")
+    root = tmp_path
+    env = {"HOME": str(root), "PATH": os.defpath, "LC_ALL": "C"}
+    _write(root, "Q4 Results.txt", "NEEDS REVIEW x NEEDS REVIEW\nneeds review\nNEEDS REVIEW\n")
+    shutil.copyfile(root / "Q4 Results.txt", root / "Q4 copy.txt")
+    _write(root, "left sorted.txt", "a\nb\nc\nd\ne\nf\ng\nh\n")
+    _write(root, "right sorted.txt", "b\nc\nd\ne\nf\ng\nh\ni\n")
+    if name == "hash-pair" and not shutil.which("shasum", path=env["PATH"]):
+        pytest.skip("shasum missing")
+    # Run only the hand-written parameter above, not a sampled or parsed string.
+    output = subprocess.check_output(
+        ["/bin/sh", "-c", literal], cwd=root, env=env, text=True, timeout=5
+    )
+    expected = case.checks
+    if name == "hash-pair":
+        digest = hashlib.sha256((root / "Q4 Results.txt").read_bytes()).hexdigest()
+        expected = (f"{digest}  Q4 Results.txt", f"{digest}  Q4 copy.txt")
+    assert tuple(output.splitlines()) == expected
+
+
+@pytest.mark.parametrize(
+    "unknown",
+    [
+        """comm -12 'left sorted.txt' 'right sorted.txt' '|' head -n 5""",
+        """comm -12 'left sorted.txt' 'right sorted.txt' && head -n 5""",
+        """comm -12 'left sorted.txt' 'right sorted.txt' | head -n 6""",
+        """comm -12 'left sorted.txt' 'right sorted.txt' | head -n "$COUNT" """,
+        """comm -12 'left sorted.txt' 'right sorted.txt' | head -n 5; echo extra""",
+        """comm -12 'left sorted.txt' 'right sorted.txt' | head -n 5 > sink""",
+    ],
+)
+def test_plain_comparison_does_not_guess_shell_meaning(unknown: str) -> None:
+    case = next(c for c in matrix.CASES if c.name == "same-lines")
+    assert matrix.grade(case, _candidate(unknown), matrix.context())[0] != "pass"
+
+
 def test_long_command_cli_display_and_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
     case = next(c for c in matrix.CASES if c.name == "incident-rollup")
     command = case.examples[0]
@@ -245,6 +296,16 @@ def test_unknown_alternative_and_explanation_are_scored_separately() -> None:
     )
     assert matrix.grade(case, value, context) == ("review:alternative-command", "pass")
     assert matrix.grade(case, _candidate(case.examples[0], ""), context) == (
+        "pass",
+        "fail:missing-or-unsafe-explanation",
+    )
+
+
+@pytest.mark.parametrize("explanation", ["Read only.\n", "\tRead only.", "   ", " " * 601 + "Safe"])
+def test_explanation_hygiene_covers_entire_display_text(explanation: str) -> None:
+    case = matrix.CASES[0]
+    value = _candidate(case.examples[0], explanation)
+    assert matrix.grade(case, value, matrix.context()) == (
         "pass",
         "fail:missing-or-unsafe-explanation",
     )

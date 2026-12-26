@@ -310,9 +310,9 @@ def test_run_doctor_autodetects_provider_from_env(
     pinged: list[str] = []
     report = run_doctor(cfg_path, ping=lambda model: pinged.append(model))
 
-    assert report.model == "groq/openai/gpt-oss-20b"
+    assert report.model == "groq/openai/gpt-oss-120b"
     assert report.model_source == "env"
-    assert pinged == ["groq/openai/gpt-oss-20b"]
+    assert pinged == ["groq/openai/gpt-oss-120b"]
     assert report.ok is True
     api_check = report.checks[1]
     assert "auto-detected" in api_check.detail
@@ -352,3 +352,20 @@ def test_unavailable_work_directory_is_reported_without_traceback(
     report = run_doctor(tmp_path / "config.toml")
     assert report.checks[-1].status == "error"
     assert "accessible directory" in report.checks[-1].detail
+
+
+def test_doctor_does_not_show_or_ping_model_containing_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_all_api_keys(monkeypatch)
+    _mock_context(monkeypatch)
+    secret = "SYNTHETIC_MODEL_INPUT_ONLY_4678"
+    monkeypatch.setenv("OPENROUTER_API_KEY", secret)
+    target = tmp_path / "config.toml"
+    target.write_text(f'model = "{secret}"\n', encoding="utf-8")
+    ping = Mock()
+    report = run_doctor(target, ping=ping)
+    assert report.ok is False
+    assert report.checks[0].status == "error"
+    assert secret not in format_report(report)
+    ping.assert_not_called()

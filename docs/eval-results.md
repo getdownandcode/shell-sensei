@@ -19,7 +19,7 @@ uv run python -m tests.eval.live_product_flow --live
 
 ## Extended stress matrix
 
-18 independent multi-constraint prompts cover incident rollups, filtered Git history, quoted paths, nested file exclusions, file size and permission checks, archives, CSV/TSV/JSON aggregation, checksums, shell parsing, symlinks, sorted intersections, and local-listener inspection. The 39 offline tests pass; 17 categories run vetted literal commands in disposable fixtures, with the listener case limited to proposal/classification. Four checked commands exceed 150 characters, including a 347-character aggregation. The 207-character command fits the review/copy workflow at 48 columns without truncation.
+18 independent multi-constraint prompts cover incident rollups, filtered Git history, quoted paths, nested file exclusions, file size and permission checks, archives, CSV/TSV/JSON aggregation, checksums, shell parsing, symlinks, sorted intersections, and local-listener inspection. Offline fixture tests cover the fixed references; 17 categories run vetted literal commands in disposable fixtures, with the listener case limited to proposal/classification. Four checked commands exceed 150 characters, including a 347-character aggregation. The 207-character command fits the review/copy workflow at 48 columns without truncation.
 
 The opt-in live sampler separately measures the selected LLM's proposal and explanation quality; unrecognized alternatives require review and never execute automatically.
 
@@ -27,17 +27,32 @@ The opt-in live sampler separately measures the selected LLM's proposal and expl
 uv run python tests/eval/stress_matrix.py --live --diagnose
 ```
 
+## Gemini and NVIDIA live regression (2026-12-26)
+
+All provider requests used synthetic context and fictional data. No generated commands were automatically executed by proposal samplers.
+
+| Run | Result | Latency |
+| --- | --- | --- |
+| Gemini 3.5 Flash-Lite, 21 product cases | 16 exact passes, 5 unverified alternatives | 2.03 s median |
+| Gemini 3.5 Flash-Lite, 18 stress cases | 17 alternatives requiring review, 1 response-validation failure; 17/17 explanation hygiene passed | 2.74 s median |
+| Gemini guarded CLI flows | Package-manager probe and separately reviewed follow-up passed; Git and search were held for literal review | — |
+| NVIDIA Nemotron Lightning 30B-A3B, default setting | 4/5 sampled cases passed; one withheld PostgreSQL proposal | 12–123 s observed |
+| NVIDIA non-thinking experiment | 1 exact pass, 1 alternative, 2 failures; stopped before stress cases | 1.2–5.7 s observed |
+
+Gemini repeatedly returned a literal tab as the leading awk field separator, failing the printable command invariant. The narrow Bash/Zsh representation fix yielded three printable, safety-classified responses in three targeted live retests; the aggregation programs remained unverified alternatives. Offline fixtures check byte-for-byte argv and actual awk output, including attached and separate `-F` options. Other controls remain rejected.
+
+The follow-up Gemini run made 17 observable product proposals (14 exact passes, 3 review-required variants) before the Mac disconnected; later results were not available. This was not a completed full post-fix run. The final review tightened clarification and tool-availability grading; those later criteria were not applied retroactively to live scores.
+
+The product and stress harnesses deliberately separate exact or proven equivalent commands from unknown variants. A review outcome is not proof of wrong syntax or correctness. No performance or live model accuracy claim is inferred from the offline suite.
+
 ## Legacy proposal benchmark
 
 **Status: baseline not yet run.**
 
 On 2026-12-13 no provider API keys were present in the development
 environment for this release prep (`GEMINI_API_KEY`/`GOOGLE_API_KEY`,
-`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GROQ_API_KEY` all unset), so no
-live evaluation numbers exist yet. Nothing below is measured data — this file
-is a placeholder until the commands under "How to run" have been executed.
-`tests/eval/run_eval.py` overwrites this file with real, dated results
-(model, provider, accuracy, per-gate-level counts, and average latency).
+`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GROQ_API_KEY` all unset), so the legacy benchmark below has not been run. For actual later live evaluation results, see the separate product and stress sections above.
+`tests/eval/run_eval.py` writes its separate dated legacy report (model, provider, accuracy, per-gate-level counts, and average latency) to `docs/eval-legacy-results.md` by default.
 
 ## Summary
 
@@ -60,12 +75,11 @@ is a placeholder until the commands under "How to run" have been executed.
 ## How to run
 
 Export a provider key in your shell, then run the suite against at least two
-providers and keep the most recent dated output as the baseline (the runner
-writes this file itself):
+providers and keep the most recent dated legacy output as the baseline:
 
 ```bash
 export GEMINI_API_KEY='YOUR_KEY_HERE'
-uv run python tests/eval/run_eval.py --model gemini/gemini-2.5-flash
+uv run python tests/eval/run_eval.py --model gemini/gemini-3.5-flash-lite
 
 export OPENAI_API_KEY='YOUR_KEY_HERE'
 uv run python tests/eval/run_eval.py --model openai/gpt-4o-mini
@@ -75,9 +89,9 @@ Run it the same way for Anthropic and Groq if keys are available:
 
 ```bash
 uv run python tests/eval/run_eval.py --model anthropic/claude-haiku-4-5
-uv run python tests/eval/run_eval.py --model groq/openai/gpt-oss-20b
+uv run python tests/eval/run_eval.py --model groq/openai/gpt-oss-120b
 ```
 
 The harness never executes proposed commands and is never run in CI (it needs
-a real API key). Each run regenerates this file with the run date, model, and
+a real API key). Each run regenerates its separate report with the run date, model, and
 provider in the header.

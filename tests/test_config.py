@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from shell_sensei.config import (
     resolve_model,
     save_config,
 )
-from shell_sensei.models import AppConfig
+from shell_sensei.models import AppConfig, validate_model_name
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -215,7 +216,7 @@ def test_detect_provider_from_env_first_found_wins() -> None:
 
 def test_config_roundtrips_non_bmp_model_name(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
-    cfg = AppConfig(model="custom/🌧\x7f")
+    cfg = AppConfig(model="custom/🌧")
     save_config(cfg, path)
     assert load_config(path) == cfg
 
@@ -235,3 +236,83 @@ def test_failed_config_publication_preserves_previous_model(
         save_config(AppConfig(model="test/replacement"), path)
     assert load_config(path) == original
     assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    "bad_model",
+    [
+        "sk-demo-fixture-key-55555",
+        "provider/sk-or-v1-test-fixture-value",
+        "AIzaexampleplaceholder000000000000000",
+        "gsk_demo_synthetic_only_fixture",
+        "nvapi-synthetic-test-fixture-00000",
+        "https://demo-user:example-pass@host.example/repo",
+        "https://example-token@host.example/model",
+        "provider/model?api_key=demo-value",
+        "Bearer example-test-value",
+        "provider/model\x7f",
+        "\tprovider/model",
+        "provider/foo\nbar",
+        "provider/\x1b[31mmodel",
+    ],
+)
+def test_secret_and_control_models_rejected_at_config_boundaries(
+    tmp_path: Path, bad_model: str
+) -> None:
+    target = tmp_path / "config.toml"
+    original = b'model = "test/original"\n'
+    target.write_bytes(original)
+    with pytest.raises(ValueError) as invalid:
+        AppConfig(model=bad_model)
+    assert bad_model not in str(invalid.value)
+    with pytest.raises(ValueError) as flag_error:
+        resolve_model(bad_model, environ={})
+    assert bad_model not in str(flag_error.value)
+    with pytest.raises(ConfigError) as save_error:
+        save_config(AppConfig.model_construct(model=bad_model), target)
+    assert bad_model not in str(save_error.value)
+    assert target.read_bytes() == original
+    target.write_text("model = " + json.dumps(bad_model) + "\n", encoding="utf-8")
+    with pytest.raises(ConfigError) as load_error:
+        load_config(target)
+    assert bad_model not in str(load_error.value)
+
+
+def test_exported_key_cannot_be_used_as_model_even_without_recognizable_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "fixtureOpaque123"
+    env = {"OPENROUTER_API_KEY": secret}
+    monkeypatch.setenv("OPENROUTER_API_KEY", secret)
+    target = tmp_path / "config.toml"
+    for model in (secret, "custom/" + secret):
+        with pytest.raises(ValueError, match="Invalid model name") as resolved_error:
+            resolve_model(model, environ=env)
+        assert secret not in str(resolved_error.value)
+        with pytest.raises(ConfigError, match="Invalid model name") as saved_error:
+            save_config(AppConfig.model_construct(model=model), target)
+        assert secret not in str(saved_error.value)
+        assert not target.exists()
+    target.write_text("model = " + json.dumps(secret), encoding="utf-8")
+    with pytest.raises(ConfigError) as load_error:
+        load_config(target)
+    assert secret not in str(load_error.value)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gpt-4o-mini",
+        "openrouter/openai/gpt-oss-120b:free",
+        "custom/org-name/Model9StandalonePinnedSnapshot20261226a4e5f67890abcdef0123456789",
+        "ollama/llama3.2:3b",
+        "anthropic/claude-haiku-4-5",
+        "custom/🌧",
+    ],
+)
+def test_legitimate_model_names_remain_valid(model: str) -> None:
+    assert validate_model_name(" " + model + " ", environ={"OPENAI_API_KEY": "x"}) == model
+    assert AppConfig(model=model).model == model
+    resolved = resolve_model(model, environ={})
+    assert resolved is not None
+    assert resolved.model == model

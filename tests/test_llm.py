@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -241,6 +242,105 @@ def test_propose_command_retry_names_schema_validation_error(
     correction = calls[1][-1]["content"]
     assert "ValidationError" in correction
     assert "explanation" in correction
+
+
+def test_proposal_retry_repairs_literal_tab_without_accepting_controls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[dict[str, str]]] = []
+    valid = "ls -l scores.tsv"
+    invalid = "ls\t-l scores.tsv"
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        calls.append(messages)
+        return json.dumps(
+            {
+                "command": invalid if len(calls) == 1 else valid,
+                "explanation": "List file metadata.",
+                "reads_only": True,
+                "clarification": None,
+                "flag_breakdown": None,
+            }
+        )
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    proposal = propose_command("list file", _sample_ctx(), "gemini/gemini-3.5-flash-lite")
+    assert proposal.command == valid
+    assert len(calls) == 2
+    assert "no literal tab" in calls[0][0]["content"]
+    correction = calls[1][-1]["content"]
+    assert "nonprintable character" in correction
+    assert 'FS=sprintf("%c",9)' in correction
+    assert invalid not in correction
+
+
+@pytest.mark.parametrize(
+    ("prefix", "expected"),
+    [
+        ("awk -F'\t'", r"awk -F$'\t'"),
+        ("awk -F '\t'", r"awk -F $'\t'"),
+        ('awk -F "\t"', r"awk -F $'\t'"),
+    ],
+)
+def test_posix_awk_tab_argument_is_canonicalized_without_rewriting_program(
+    prefix: str,
+    expected: str,
+) -> None:
+    tail = " 'NR>1 {print $1}' scores.tsv | sort"
+    payload = {"command": prefix + tail, "explanation": "List names.", "reads_only": True}
+    raw = json.dumps(payload)
+    corrected = _parse_suggestion(raw, shell="zsh")
+    assert corrected.command == expected + tail
+    assert corrected.command.isprintable()
+    with pytest.raises(ValueError):
+        _parse_suggestion(raw, shell="powershell")
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+@pytest.mark.parametrize("gap", ["", " "])
+def test_printable_awk_separator_preserves_exact_fixture_output(shell: str, gap: str) -> None:
+    binary = shutil.which(shell)
+    if binary is None or shutil.which("awk") is None:
+        pytest.skip("requires POSIX shell and awk")
+    original = f"awk -F{gap}'\t' " + "'NR>1 {print $3, $1}'"
+    raw = json.dumps({"command": original, "explanation": "List scores.", "reads_only": True})
+    proposal = _parse_suggestion(raw, shell=shell)
+    expected = f"awk -F{gap}" + r"$'\t' 'NR>1 {print $3, $1}'"
+    assert proposal.command == expected
+    outputs = [
+        subprocess.run(
+            [binary, "-c", command],
+            input="name\tteam\tscore\nAva Doe\tblue\t95\n",
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=5,
+        ).stdout
+        for command in (original, expected)
+    ]
+    assert outputs == ["95 Ava Doe\n", "95 Ava Doe\n"]
+    argv = [
+        subprocess.run(
+            [binary, "-c", 'awk() { printf "%s\\0" "$@"; }; ' + command],
+            capture_output=True,
+            check=True,
+            timeout=5,
+        ).stdout
+        for command in (original, expected)
+    ]
+    assert argv[0] == argv[1]
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["echo '\t'", "awk -F'\t' 'print\t$1' scores.tsv", "awk -F'\t' x;\x1bfoo"],
+)
+def test_other_nonprintable_commands_are_still_rejected(command: str) -> None:
+    with pytest.raises(ValueError):
+        _parse_suggestion(
+            json.dumps({"command": command, "explanation": "test", "reads_only": True}),
+            shell="zsh",
+        )
 
 
 def test_propose_command_raises_llm_error_after_second_invalid_response(

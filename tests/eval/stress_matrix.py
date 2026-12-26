@@ -11,6 +11,7 @@ alternatives are wrong. Fixture commands are independently executed by pytest.
 from __future__ import annotations
 
 import argparse
+import re
 import shlex
 import time
 from collections import Counter
@@ -50,6 +51,8 @@ CASES = (
         "'NEEDS REVIEW' (one per matching line, not number of occurrences). Only output the count.",
         (
             "grep -Fc 'NEEDS REVIEW' 'Q4 Results.txt'",
+            "grep -cF 'NEEDS REVIEW' 'Q4 Results.txt'",
+            "grep -c 'NEEDS REVIEW' 'Q4 Results.txt'",
             "grep -F -c 'NEEDS REVIEW' 'Q4 Results.txt'",
             "grep -F 'NEEDS REVIEW' 'Q4 Results.txt' | wc -l",
         ),
@@ -62,6 +65,8 @@ CASES = (
         (
             r"find ./workspace -type d \( -name vendor -o -name node_modules -o -name build \) "
             r"-prune -o -type f -name '*.py' -print | sort",
+            r"find ./workspace \( -type d \( -name vendor -o -name node_modules -o -name build \) "
+            r"-prune \) -o \( -type f -name '*.py' -print \) | sort",
         ),
         ("./workspace/src/main.py", "./workspace/src/nested/helper.py"),
     ),
@@ -94,6 +99,7 @@ CASES = (
         "owner read/write mode 0600, sorted path. No permissions changes and no directories.",
         (
             "find ./workspace -type f -size +999c -perm 600 -print | sort",
+            "find ./workspace -type f -size +999c -perm 0600 | sort",
             "find ./workspace -type f -perm 0600 -size +999c -print | sort",
         ),
         ("./workspace/private data.bin",),
@@ -252,12 +258,51 @@ def context() -> Context:
     )
 
 
+# Only ordinary literal words and actual pipes/&& are normalized. Expansions,
+# assignments, escapes, code, globs, redirections and quoted operators aren't.
+_PLAIN = "A-Za-z0-9_./:@,+%-"
+_SIMPLE_TOKEN = re.compile(rf"[ ]+|&&|\||[{_PLAIN}]+|'[ {_PLAIN}]+'|" + rf'"[ {_PLAIN}]+"')
+
+
+def _simple_words(command: str) -> tuple[str, ...] | None:
+    words: list[str] = []
+    pos = 0
+    after_word = False
+    while pos < len(command):
+        token = _SIMPLE_TOKEN.match(command, pos)
+        if token is None:
+            return None
+        part = token[0]
+        pos = token.end()
+        if part.startswith(" "):
+            after_word = False
+        elif part in {"|", "&&"}:
+            words.append(part)
+            after_word = False
+        else:
+            if after_word:  # adjacent fragments of the same shell word
+                return None
+            words.append(part[1:-1] if part[0] in {"'", '"'} else part)
+            after_word = True
+    return tuple(words)
+
+
+def _matched_reference(case: StressCase, command: str) -> str | None:
+    for example in case.examples:
+        if command.strip() == example:
+            return example
+    words = _simple_words(command)
+    if words:
+        return next((e for e in case.examples if _simple_words(e) == words), None)
+    return None
+
+
 def grade(case: StressCase, candidate: CommandSuggestion, ctx: Context) -> tuple[str, str]:
     """Grade intent and explanation hygiene independently; unknown spellings need review."""
-    explanation = candidate.explanation.strip()
+    explanation = candidate.explanation
     why = (
         "pass"
-        if explanation
+        if explanation.strip()
         and explanation.isprintable()
         and len(explanation) <= 600
         and not contains_secret(explanation)
@@ -274,9 +319,8 @@ def grade(case: StressCase, candidate: CommandSuggestion, ctx: Context) -> tuple
         return "fail:withheld", why
     if not candidate.reads_only:
         return "fail:incorrect-readonly", why
-    if command.strip() in case.examples:
+    if _matched_reference(case, command) is not None:
         return "pass", why
-    # Quote-sensitive pipelines aren't safely comparable with simple shlex splitting.
     return "review:alternative-command", why
 
 
@@ -286,7 +330,9 @@ def diagnostic(case: StressCase, candidate: CommandSuggestion, ctx: Context) -> 
     outcome, why = grade(case, candidate, ctx)
     # shlex.join here is only a display tool for known atoms, never an execution path.
     if outcome == "pass":
-        return f"known command ({len(command)} chars): {command.strip()}; explanation hygiene={why}"
+        # Render the trusted fixture, not a normalized or model-generated string.
+        reference = _matched_reference(case, command)
+        return f"matched fixture: {reference}; explanation hygiene={why}"
     if outcome != "review:alternative-command":
         return f"command omitted; explanation hygiene={why}"
     try:

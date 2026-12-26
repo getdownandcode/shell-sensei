@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -49,6 +52,120 @@ def test_reference_intent_and_visibility(case: Case) -> None:
 def test_wrong_operation_must_not_receive_pass(name: str, different: str) -> None:
     case = next(c for c in CASES if c.name == name)
     assert grade(case, _suggest(different, readonly=case.readonly), synthetic_context()) != "pass"
+
+
+@pytest.mark.parametrize("question", next(c for c in CASES if c.name == "question").questions)
+def test_reviewed_question_resolves_source_and_destination(question: str) -> None:
+    case = next(c for c in CASES if c.name == "question")
+    reply = CommandSuggestion(command=None, clarification=question, explanation="", reads_only=True)
+    assert grade(case, reply, synthetic_context()) == "pass"
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("What is your favorite food?", "review:unrecognized-clarification"),
+        ("Which file should I move?", "review:unrecognized-clarification"),
+        ("Where should I move it?", "review:unrecognized-clarification"),
+        (
+            "What are the source and destination paths? What is your password?",
+            "review:unrecognized-clarification",
+        ),
+        ("Where should I move\nit?", "fail:withheld-clarification"),
+        ("What are the source and destination paths?\x1b[0m", "fail:withheld-clarification"),
+    ],
+)
+def test_unhelpful_or_suppressed_question_is_not_a_pass(question: str, expected: str) -> None:
+    case = next(c for c in CASES if c.name == "question")
+    reply = CommandSuggestion(command=None, clarification=question, explanation="", reads_only=True)
+    assert grade(case, reply, synthetic_context()) == expected
+
+
+def test_credential_bearing_question_is_not_a_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    case = next(c for c in CASES if c.name == "question")
+    monkeypatch.setenv("SHELL_TEST_API_KEY", "fixture-secret-do-not-show")
+    reply = CommandSuggestion(
+        command=None,
+        clarification="What are the source and destination paths? fixture-secret-do-not-show",
+        explanation="",
+        reads_only=True,
+    )
+    assert grade(case, reply, synthetic_context()) == "fail:withheld-clarification"
+
+
+def test_reference_tool_is_required_in_declared_context() -> None:
+    case = next(c for c in CASES if c.name == "search")
+    reply = _suggest("rg -F ERROR app.log")
+    ctx = synthetic_context()
+    assert grade(case, reply, ctx) == "pass"
+    ctx.tools.remove("rg")
+    assert grade(case, reply, ctx) == "fail:unavailable-tool"
+
+
+@pytest.mark.skipif(os.name != "posix" or not shutil.which("git"), reason="needs POSIX and git")
+def test_git_diff_references_exclude_staged_only_changes(tmp_path: Path) -> None:
+    env = {
+        "HOME": str(tmp_path),
+        "PATH": os.defpath,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "LC_ALL": "C",
+    }
+    subprocess.run(["git", "init", "-q", "--template="], cwd=tmp_path, env=env, check=True)
+    (tmp_path / "staged.txt").write_text("staged-only\n")
+    (tmp_path / "unstaged.txt").write_text("base\n")
+    subprocess.run(["git", "add", "--", "."], cwd=tmp_path, env=env, check=True)
+    (tmp_path / "unstaged.txt").write_text("new\n")
+    for command in next(c for c in CASES if c.name == "git-diff").examples:
+        result = subprocess.check_output(
+            shlex.split(command), cwd=tmp_path, env=env, text=True, timeout=5
+        )
+        assert "unstaged.txt" in result and "+new" in result
+        assert "staged.txt" not in result.replace("unstaged.txt", "")
+
+
+def test_curl_references_preserve_head_loopback_and_no_redirects() -> None:
+    options = {"-I": {"head"}, "--head": {"head"}, "-sI": {"silent", "head"}}
+    for command in next(c for c in CASES if c.name == "localhost").examples:
+        tool, flag, url = shlex.split(command)
+        assert tool == "curl" and url == "http://127.0.0.1:8080/health"
+        assert options[flag] in ({"head"}, {"head", "silent"})
+    # This checks the intended request, not an actual HTTP call.
+
+
+def test_postgres_references_have_the_exact_local_only_contract() -> None:
+    # Verify option boundaries and values independently; no Docker daemon, network, or secrets.
+    options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    options.add_argument("-d", "--detach", action="count")
+    options.add_argument("--name", action="append")
+    options.add_argument("-p", "--publish", action="append")
+    options.add_argument("-e", "--env", action="append")
+    for example in next(c for c in CASES if c.name == "postgres").examples:
+        argv = shlex.split(example)
+        assert argv[:2] == ["docker", "run"] and argv[-1] == "postgres:16"
+        assert vars(options.parse_args(argv[2:-1])) == {
+            "detach": 1,
+            "name": ["pg-demo"],
+            "publish": ["127.0.0.1:5432:5432"],
+            "env": ["POSTGRES_PASSWORD"],
+        }
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS stat syntax and output")
+def test_macos_stat_displays_actual_fixture_permissions(tmp_path: Path) -> None:
+    report = tmp_path / "report.txt"
+    report.touch(mode=0o600)
+    result = subprocess.run(
+        ["/usr/bin/stat", "report.txt"],
+        cwd=tmp_path,
+        env={"HOME": str(tmp_path), "LC_ALL": "C", "PATH": os.defpath},
+        check=True,
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+    assert "-rw-------" in result.stdout.split()
+    assert report.stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.skipif(os.name != "posix" or not shutil.which("git"), reason="needs POSIX and git")
@@ -144,6 +261,11 @@ def test_ordinary_language_to_reviewed_commands_in_disposable_repo(
         assert "Skipped" in result.output and "Cancelled" in result.output
         assert len(prompts) == 8
         assert not (checkout / "newdir").exists()
+
+
+def test_legacy_runner_default_keeps_curated_results_separate() -> None:
+    default = run_eval._build_parser().parse_args([]).md_out
+    assert default.name == "eval-legacy-results.md" and default.parent.name == "docs"
 
 
 def test_manual_runner_fails_for_an_incorrect_but_safe_proposal(

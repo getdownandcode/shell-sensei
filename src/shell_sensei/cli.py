@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
-from pydantic import ValidationError
 from typer.core import TyperCommand, TyperGroup
 
 from shell_sensei import __version__
@@ -45,6 +44,7 @@ from shell_sensei.models import (
     ExecutionResult,
     Verdict,
     classify_no_command,
+    validate_model_name,
 )
 from shell_sensei.recipes import (
     RecipeError,
@@ -644,10 +644,9 @@ def _run_interactive_workflow(
 def _save_validated_model(value: str) -> None:
     """Validate a model via AppConfig, persist it, and display env-var setup instructions."""
     try:
-        validated = AppConfig(model=value)
-    except ValidationError as exc:
-        msg = exc.errors()[0]["msg"] if exc.errors() else "invalid model"
-        print_error(f"Invalid model: {msg}")
+        validated = AppConfig(model=validate_model_name(value, environ=os.environ))
+    except ValueError as exc:
+        print_error(str(exc))
         raise typer.Exit(code=1) from exc
 
     try:
@@ -820,8 +819,10 @@ def config(
     typer.echo(f"Current config ({config_path()}): model={current.model or '(none saved)'}")
     value = str(
         typer.prompt(
-            "Model (provider/model, e.g. gemini/gemini-2.5-flash or openai/gpt-4o-mini)",
+            "Model (provider/model, e.g. gemini/gemini-3.5-flash-lite or openai/gpt-4o-mini; "
+            "input hidden to avoid displaying accidental credentials)",
             default=current.model,
+            hide_input=True,
         )
     )
     _save_validated_model(value)

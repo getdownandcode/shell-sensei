@@ -24,6 +24,11 @@ _PROPOSE_SYSTEM_PROMPT = (
     "You are shell-sensei, a shell command assistant.\n"
     "Propose exactly ONE single-line shell command tailored to the user's OS and shell, "
     "or set command to null if the request is ambiguous or needs clarification.\n"
+    "The decoded command must contain only printable characters: no literal tab, newline, "
+    "carriage return or other control characters. Avoid JSON tab escapes entirely: "
+    "for a TSV awk command use a printable field separator expression such as "
+    'BEGIN {FS=sprintf("%c",9)} rather than a literal tab. '
+    "Use ordinary spaces between arguments.\n"
     "Respond with ONLY a single JSON object (no markdown fences, no extra text) with exact keys:\n"
     '- "command": single-line shell command string for the context OS/shell, or null if ambiguous\n'
     '- "explanation": short plain-English explanation of what the command does '
@@ -384,25 +389,53 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def _validate_candidate(data: Any) -> CommandSuggestion:
+_AWK_LITERAL_TAB = re.compile(r"""^(awk +-F *)(['"])\t\2(?= )""")
+
+
+def _canonicalize_awk_separator(command: str, shell: str | None) -> str:
+    """Represent one literal awk separator as the equivalent printable shell argument.
+
+    Only the standalone -F tab argument of a leading awk invocation is eligible.
+    Preserve the rest byte-for-byte; every other control character still fails
+    validation, and the resulting command must pass the ordinary safety gate.
+    """
+    if shell not in {"bash", "zsh"} or command.count("\t") != 1:
+        return command
+    if not command.replace("\t", "", 1).isprintable():
+        return command
+    match = _AWK_LITERAL_TAB.match(command)
+    if match is None:
+        return command
+    # ANSI-C quoting produces the original literal-tab argv on Bash/Zsh.
+    return match[1] + r"$'\t'" + command[match.end() :]
+
+
+def _validate_candidate(data: Any, *, shell: str | None = None) -> CommandSuggestion:
     proposal = CommandSuggestion.model_validate(data, strict=True)
     if not proposal.explanation.strip():
         raise ValueError("expected a nonempty explanation")
-    if proposal.command is not None and (
-        not proposal.command.strip() or not proposal.command.isprintable() or proposal.clarification
-    ):
-        raise ValueError("expected a printable command without a simultaneous clarification")
+    if proposal.command is not None:
+        command = _canonicalize_awk_separator(proposal.command, shell)
+        if command != proposal.command:
+            proposal = proposal.model_copy(update={"command": command})
+        if not command.isprintable():
+            raise ValueError(
+                "command contains a nonprintable character; do not use a JSON tab escape. "
+                'For awk TSV, use BEGIN {FS=sprintf("%c",9)} to avoid a tab character'
+            )
+        if not command.strip() or proposal.clarification:
+            raise ValueError("expected a nonempty command without a simultaneous clarification")
     return proposal
 
 
-def _parse_suggestion(raw: str) -> CommandSuggestion:
+def _parse_suggestion(raw: str, *, shell: str | None = None) -> CommandSuggestion:
     """Parse and validate a raw LLM response into CommandSuggestion."""
     cleaned = _strip_code_fences(raw)
     try:
         data = json.loads(cleaned, object_pairs_hook=_unique_fields)
     except RecursionError:
         raise ValueError("JSON response nested too deeply") from None
-    return _validate_candidate(data)
+    return _validate_candidate(data, shell=shell)
 
 
 def _summarize_validation_error(err: ValueError) -> str:
@@ -448,7 +481,7 @@ def propose_command(
 
     raw = _call_model(model, list(messages))
     try:
-        return _parse_suggestion(raw)
+        return _parse_suggestion(raw, shell=ctx.shell)
     except ValueError as first_err:
         err_summary = _summarize_validation_error(first_err)
         # The original task plus validation reason suffice; never resend malformed model text.
@@ -467,7 +500,7 @@ def propose_command(
 
     retry_raw = _call_model(model, list(messages))
     try:
-        return _parse_suggestion(retry_raw)
+        return _parse_suggestion(retry_raw, shell=ctx.shell)
     except ValueError as second_err:
         second_summary = _summarize_validation_error(second_err)
         raise LLMError(

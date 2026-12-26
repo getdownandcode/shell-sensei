@@ -18,7 +18,7 @@ uv tool install shell-sensei
 pipx install shell-sensei
 ```
 
-The interactive workflow requires v0.3.0 or newer. Before that release reaches PyPI, install the latest source by replacing `shell-sensei` in either command with `git+https://github.com/getdownandcode/shell-sensei.git`.
+The interactive workflow requires v0.3.0 or newer.
 
 ### 2. Choose your provider
 
@@ -35,7 +35,7 @@ sensei config --model openrouter/openai/gpt-oss-120b:free
 
 ```bash
 export GEMINI_API_KEY='YOUR_KEY_HERE'
-sensei config --model gemini/gemini-2.5-flash
+sensei config --model gemini/gemini-3.5-flash-lite
 ```
 
 **OpenAI**
@@ -56,7 +56,7 @@ sensei config --model anthropic/claude-haiku-4-5
 
 ```bash
 export GROQ_API_KEY='YOUR_KEY_HERE'
-sensei config --model groq/openai/gpt-oss-20b
+sensei config --model groq/openai/gpt-oss-120b
 ```
 
 **DeepSeek**
