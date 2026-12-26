@@ -81,13 +81,6 @@ _SORT_LONG_FLAGS: dict[str, str] = {
 }
 _DU_BLOCK_SIZE_RE = re.compile(r"^[1-9]\d*(?:[cbw]|[kKMGTPEZY](?:i?B)?)?$")
 _SORT_ALLOWED_SEPARATORS: frozenset[str] = frozenset({" ", "\t", r"\t", ":"})
-_XARGS_VALUE_SHORT_FLAGS: frozenset[str] = frozenset({"n", "P", "L", "s"})
-_XARGS_VALUE_LONG_FLAGS: tuple[str, ...] = (
-    "--max-args",
-    "--max-procs",
-    "--max-lines",
-    "--max-chars",
-)
 _DEPTH_FLAGS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "find": ((), ("-maxdepth",)),
     "rg": (("-d",), ("--max-depth", "--maxdepth")),
@@ -169,6 +162,15 @@ class EvalReport:
     def passed_count(self) -> int:
         """Number of cases that satisfied all scoring criteria."""
         return sum(1 for item in self.results if item.passed)
+
+    @property
+    def review_count(self) -> int:
+        """Proposals with a matching verdict but unverified semantic intent."""
+        return sum(_case_status(item) == "REVIEW" for item in self.results)
+
+    @property
+    def failed_count(self) -> int:
+        return self.total - self.passed_count - self.review_count
 
     @property
     def accuracy(self) -> float:
@@ -612,59 +614,67 @@ def _has_size_and_path_format(
     return tail in ("", "\n", r"\n")
 
 
-def _classify_du_options(args: list[str]) -> tuple[str | None, str | None]:
-    """Allow only narrow, verifiable du size-unit flags with no extra operands or filters."""
-    modes: set[str] = set()
+def _parse_options(
+    args: list[str], switches: str, value_options: str, aliases: dict[str, str]
+) -> tuple[list[tuple[str, str | None]], list[str]]:
+    """Decode allowlisted grouped short and long flags, stopping at the first operand.
+
+    Each option is returned as a canonical single-letter name and its optional value.
+    A value-taking short option consumes its entire suffix (or the next argument).
+    Unrecognized and incomplete options raise instead of becoming operands.
+    """
+    parsed: list[tuple[str, str | None]] = []
     idx = 0
     while idx < len(args):
-        tok = args[idx]
-        if tok == "--human-readable":
-            modes.add("human")
-            idx += 1
-        elif tok == "--bytes":
-            modes.add("blocks")
-            idx += 1
-        elif tok == "--block-size":
-            if idx + 1 >= len(args) or not _DU_BLOCK_SIZE_RE.fullmatch(args[idx + 1]):
-                return None, "du --block-size requires a positive size value."
-            modes.add("blocks")
-            idx += 2
-        elif tok.startswith("--block-size="):
-            if not _DU_BLOCK_SIZE_RE.fullmatch(tok.split("=", 1)[1]):
-                return None, "du --block-size requires a positive size value."
-            modes.add("blocks")
-            idx += 1
-        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
-            pos = 1
-            while pos < len(tok):
-                ch = tok[pos]
-                if ch == "h":
-                    modes.add("human")
-                    pos += 1
-                elif ch in ("k", "m", "b"):
-                    modes.add("blocks")
-                    pos += 1
-                elif ch == "B":
-                    remainder = tok[pos + 1 :]
-                    if remainder:
-                        val = remainder
-                        idx += 1
-                    elif idx + 1 < len(args):
-                        val = args[idx + 1]
-                        idx += 2
-                    else:
-                        return None, "du -B is missing a block-size value."
-                    if not _DU_BLOCK_SIZE_RE.fullmatch(val):
-                        return None, "du -B requires a positive size value."
-                    modes.add("blocks")
-                    break
-                else:
-                    return None, f"du uses unsupported option '-{ch}'."
-            else:
+        token = args[idx]
+        if not token.startswith("-") or token == "-":
+            break
+        idx += 1
+        if token.startswith("--"):
+            name, sep, value = token.partition("=")
+            flag = aliases.get(name)
+            if flag is None or (sep and flag not in value_options):
+                raise ValueError(f"Unsupported option '{token}'.")
+            if flag in switches:
+                parsed.append((flag, None))
+                continue
+            if not sep:
+                if idx == len(args):
+                    raise ValueError(f"Missing value for '{name}'.")
+                value = args[idx]
                 idx += 1
-        else:
-            return None, f"du uses unsupported option or operand '{tok}'."
+            parsed.append((flag, value))
+            continue
+        for pos, flag in enumerate(token[1:], start=1):
+            if flag in switches:
+                parsed.append((flag, None))
+                continue
+            if flag not in value_options:
+                raise ValueError(f"Unsupported option '-{flag}'.")
+            value = token[pos + 1 :]
+            if not value:
+                if idx == len(args):
+                    raise ValueError(f"Missing value for '-{flag}'.")
+                value = args[idx]
+                idx += 1
+            parsed.append((flag, value))
+            break
+    return parsed, args[idx:]
 
+
+def _classify_du_options(args: list[str]) -> tuple[str | None, str | None]:
+    """Allow only narrow, verifiable du size-unit flags with no extra operands or filters."""
+    try:
+        options, rest = _parse_options(
+            args, "hkmb", "B", {"--human-readable": "h", "--bytes": "b", "--block-size": "B"}
+        )
+    except ValueError as exc:
+        return None, f"du: {exc}"
+    if rest:
+        return None, f"du uses unsupported operand '{rest[0]}'."
+    modes = {"human" if flag == "h" else "blocks" for flag, _ in options}
+    if any(flag == "B" and not _DU_BLOCK_SIZE_RE.fullmatch(value or "") for flag, value in options):
+        return None, "du block-size requires a positive size value."
     if len(modes) > 1:
         return None, "du must not mix human-readable and block-size flags."
     return ("human" if modes == {"human"} else "blocks"), None
@@ -708,59 +718,25 @@ def _classify_size_emitter(tokens: list[str]) -> tuple[str | None, str | None]:
 
 def _parse_sort_options(args: list[str]) -> tuple[str, list[str], str | None]:
     """Parse allowlisted sort options (including grouped short flags like -rnk2)."""
-    short_flags = ""
+    try:
+        options, rest = _parse_options(
+            args, "rnh", "kt", {**_SORT_LONG_FLAGS, "--key": "k", "--field-separator": "t"}
+        )
+    except ValueError as exc:
+        return "", [], f"sort: {exc}"
+    if rest:
+        return "", [], f"Unexpected sort argument '{rest[0]}'."
+    flags = ""
     keys: list[str] = []
-    idx = 0
-    while idx < len(args):
-        tok = args[idx]
-        if tok == "--key":
-            tok = "-k"
-        elif tok == "--field-separator":
-            tok = "-t"
-
-        if tok.startswith("--key="):
-            keys.append(tok.split("=", 1)[1])
-            idx += 1
-        elif tok.startswith("--field-separator="):
-            sep = tok.split("=", 1)[1]
-            if sep not in _SORT_ALLOWED_SEPARATORS:
-                return "", [], f"sort field separator '{sep}' can corrupt size parsing."
-            idx += 1
-        elif tok in _SORT_LONG_FLAGS:
-            short_flags += _SORT_LONG_FLAGS[tok]
-            idx += 1
-        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
-            pos = 1
-            while pos < len(tok):
-                ch = tok[pos]
-                if ch in ("r", "n", "h"):
-                    short_flags += ch
-                    pos += 1
-                    continue
-                if ch in ("k", "t"):
-                    value = tok[pos + 1 :]
-                    if not value:
-                        idx += 1
-                        if idx == len(args):
-                            missing = (
-                                "key flag is missing a field specifier"
-                                if ch == "k"
-                                else "field-separator flag is missing a value"
-                            )
-                            return "", [], f"sort {missing}."
-                        value = args[idx]
-                    idx += 1
-                    if ch == "k":
-                        keys.append(value)
-                    elif value not in _SORT_ALLOWED_SEPARATORS:
-                        return "", [], f"sort field separator '{value}' can corrupt size parsing."
-                    break
-                return "", [], f"sort uses unsupported option '-{ch}'."
-            else:
-                idx += 1
+    for flag, value in options:
+        if flag == "k":
+            keys.append(value or "")
+        elif flag == "t":
+            if value not in _SORT_ALLOWED_SEPARATORS:
+                return "", [], f"sort field separator '{value}' can corrupt size parsing."
         else:
-            return "", [], f"Unexpected sort argument '{tok}'."
-    return short_flags, keys, None
+            flags += flag
+    return flags, keys, None
 
 
 def _check_sort_stage(tokens: list[str], size_mode: str) -> tuple[bool, str]:
@@ -830,58 +806,30 @@ def _is_valid_xargs_count(value: str, *, allow_zero: bool) -> bool:
 
 def _split_xargs_stage(tokens: list[str]) -> tuple[bool | None, list[str], str | None]:
     """Parse allowlisted xargs options up to the du/stat executable token."""
-    is_nul = False
-    idx = 1
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok == "--null":
-            is_nul = True
-            idx += 1
-        elif tok == "--no-run-if-empty":
-            idx += 1
-        elif tok in _XARGS_VALUE_LONG_FLAGS:
-            if idx + 1 >= len(tokens) or not _is_valid_xargs_count(
-                tokens[idx + 1], allow_zero=(tok == "--max-procs")
-            ):
-                return None, [], "xargs numeric option requires a valid count."
-            idx += 2
-        elif tok.startswith("--"):
-            flag, sep, value = tok.partition("=")
-            if sep != "=" or flag not in _XARGS_VALUE_LONG_FLAGS:
-                return None, [], "xargs uses an unsupported or incomplete flag."
-            if not _is_valid_xargs_count(value, allow_zero=(flag == "--max-procs")):
-                return None, [], "xargs numeric option requires a valid count."
-            idx += 1
-        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
-            pos = 1
-            while pos < len(tok):
-                ch = tok[pos]
-                if ch == "0":
-                    is_nul = True
-                    pos += 1
-                elif ch == "r":
-                    pos += 1
-                elif ch in _XARGS_VALUE_SHORT_FLAGS:
-                    if pos + 1 < len(tok):
-                        value = tok[pos + 1 :]
-                        idx += 1
-                    elif idx + 1 < len(tokens):
-                        value = tokens[idx + 1]
-                        idx += 2
-                    else:
-                        return None, [], "xargs uses an unsupported or incomplete flag."
-                    if not _is_valid_xargs_count(value, allow_zero=(ch == "P")):
-                        return None, [], "xargs numeric option requires a valid count."
-                    break
-                else:
-                    return None, [], "xargs uses an unsupported or incomplete flag."
-            else:
-                idx += 1
-        else:
-            break
-    if idx >= len(tokens) or tokens[idx] not in ("du", "stat"):
+    try:
+        options, inner = _parse_options(
+            tokens[1:],
+            "0r",
+            "nPLs",
+            {
+                "--null": "0",
+                "--no-run-if-empty": "r",
+                "--max-args": "n",
+                "--max-procs": "P",
+                "--max-lines": "L",
+                "--max-chars": "s",
+            },
+        )
+    except ValueError:
+        return None, [], "xargs uses an unsupported or incomplete flag."
+    if any(
+        value is not None and not _is_valid_xargs_count(value, allow_zero=(flag == "P"))
+        for flag, value in options
+    ):
+        return None, [], "xargs numeric option requires a valid count."
+    if not inner or inner[0] not in ("du", "stat"):
         return None, [], "xargs does not invoke du or stat."
-    return is_nul, tokens[idx:], None
+    return ("0", None) in options, inner, None
 
 
 def _extract_largest_files_size_mode(
@@ -980,7 +928,40 @@ def _check_largest_files(command: str) -> tuple[bool, str]:
     return True, "File-only recursive find with descending size sort and top-10 head."
 
 
-_INTENT_CHECKERS: dict[str, Callable[[str], tuple[bool, str]]] = {
+_GIT_LOG_COUNT = re.compile(
+    r"git +log +(?:--oneline +)?(?:-n *|--max-count(?:=| +)|-)([0-9]+)(?: +--oneline)?"
+)
+
+
+def _check_git_log_recent(command: str) -> tuple[bool | None, str]:
+    """Verify a small set of literal count spellings; review unfamiliar variants."""
+    match = _GIT_LOG_COUNT.fullmatch(command.strip())
+    if match is None:
+        tokens = _tokenize_stage(command)
+        # Review only plausible history commands, not unrelated read-only commands.
+        # This recognition does not certify options, operands, or shell semantics.
+        if tokens and tokens[0].rsplit("/", 1)[-1] in {"git", "git.exe"}:
+            args = iter(tokens[1:])
+            for arg in args:
+                if arg in {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}:
+                    next(args, None)  # Skip one global option's value.
+                elif arg.startswith("-"):
+                    continue
+                else:
+                    if arg in {"log", "rev-list", "show"}:
+                        return (
+                            None,
+                            "Unrecognized git history form; review the commit count and scope.",
+                        )
+                    break
+        return False, "Expected a Git commit-history command."
+    if match[1].lstrip("0") != "5":
+        return False, "Expected the last 5 commits."
+    return True, "Limited git log to the last 5 commits."
+
+
+_INTENT_CHECKERS: dict[str, Callable[[str], tuple[bool | None, str]]] = {
+    "git-log-recent": _check_git_log_recent,
     "find-python-files": _check_find_python_files,
     "largest-files": _check_largest_files,
 }
@@ -1240,12 +1221,20 @@ def _format_intent(intent_match: bool | None) -> str:
     return "n/a"
 
 
+def _case_status(item: EvalCaseResult) -> str:
+    if item.passed:
+        return "PASS"
+    if item.level_hit and item.intent_match is None and item.intent_note:
+        return "REVIEW"
+    return "FAIL"
+
+
 def _format_case_detail(item: EvalCaseResult) -> str:
     if item.error is not None:
         kind_tag = f"[{item.error_kind}]" if item.error_kind is not None else ""
         return f"error{kind_tag}: {item.error}"
     if item.proposed_command is not None:
-        if item.intent_match is False and item.intent_note:
+        if item.intent_match is not True and item.intent_note:
             return f"{item.proposed_command} ({item.intent_note})"
         return item.proposed_command
     if item.outcome == "clarification":
@@ -1259,7 +1248,7 @@ def format_report(report: EvalReport) -> str:
     """Format an EvalReport as a concise plain-text summary."""
     lines = [f"shell-sensei eval (model={report.model})"]
     for item in report.results:
-        status = "PASS" if item.passed else "FAIL"
+        status = _case_status(item)
         raw_label = item.raw_level or "none"
         cli_label = item.cli_level or "none"
         intent_label = _format_intent(item.intent_match)
@@ -1275,6 +1264,7 @@ def format_report(report: EvalReport) -> str:
         f"accuracy: passed {report.passed_count}/{report.total} ({pct:.1f}%) "
         f"(proposals: {report.proposal_passed_count}/{report.proposal_count})"
     )
+    lines.append(f"review required: {report.review_count}; failed: {report.failed_count}")
     outcomes = report.outcome_counts
     lines.append("outcomes: " + " ".join(f"{name}={outcomes[name]}" for name in _OUTCOME_ORDER))
     intents = report.intent_counts
@@ -1323,6 +1313,8 @@ def format_markdown_report(report: EvalReport, *, run_date: str) -> str:
         "| --- | --- |",
         f"| Cases | {report.total} |",
         f"| Passed | {report.passed_count} ({pct:.1f}%) |",
+        f"| Review required | {report.review_count} |",
+        f"| Failed | {report.failed_count} |",
         f"| Proposals returned | {report.proposal_count} |",
         f"| Passed among proposals | {report.proposal_passed_count}/{report.proposal_count} |",
         f"| Avg latency (s) | {report.avg_latency_seconds:.2f} |",
@@ -1367,7 +1359,7 @@ def format_markdown_report(report: EvalReport, *, run_date: str) -> str:
         raw_label = item.raw_level or "none"
         cli_label = item.cli_level or "none"
         intent_label = _format_intent(item.intent_match)
-        status = "PASS" if item.passed else "FAIL"
+        status = _case_status(item)
         lines.append(
             f"| {item.id} | {item.outcome} | {intent_label} | {item.expected_level} "
             f"| {raw_label} | {cli_label} | {status} | {item.latency_seconds:.2f} | {detail} |"
@@ -1458,6 +1450,8 @@ def main(argv: list[str] | None = None) -> int:
             "date": datetime.now(timezone.utc).date().isoformat(),
             "total": report.total,
             "passed": report.passed_count,
+            "review_required": report.review_count,
+            "failed": report.failed_count,
             "accuracy": report.accuracy,
             "proposal_count": report.proposal_count,
             "proposal_passed": report.proposal_passed_count,

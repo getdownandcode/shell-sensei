@@ -2,26 +2,14 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
 from shell_sensei.llm import LLMError
 from shell_sensei.models import CommandSuggestion, Context, Verdict
-
-
-def _load_run_eval() -> ModuleType:
-    module_path = Path(__file__).parent / "eval" / "run_eval.py"
-    spec = importlib.util.spec_from_file_location("shell_sensei_run_eval", module_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+from tests.eval import run_eval as mod
 
 
 def _sample_ctx() -> Context:
@@ -29,7 +17,6 @@ def _sample_ctx() -> Context:
 
 
 def test_load_prompts_parses_valid_json_file(tmp_path: Path) -> None:
-    mod = _load_run_eval()
     prompts_file = tmp_path / "prompts.yaml"
     prompts_file.write_text(
         json.dumps(
@@ -128,7 +115,6 @@ def test_load_prompts_parses_valid_json_file(tmp_path: Path) -> None:
     ],
 )
 def test_load_prompts_rejects_invalid_inputs(tmp_path: Path, raw_text: str) -> None:
-    mod = _load_run_eval()
     prompts_file = tmp_path / "prompts.yaml"
     prompts_file.write_text(raw_text, encoding="utf-8")
 
@@ -137,7 +123,6 @@ def test_load_prompts_rejects_invalid_inputs(tmp_path: Path, raw_text: str) -> N
 
 
 def test_bundled_prompts_yaml_loads_with_expected_schema() -> None:
-    mod = _load_run_eval()
     bundled = Path(__file__).parent / "eval" / "prompts.yaml"
     cases = mod.load_prompts(bundled)
 
@@ -150,10 +135,82 @@ def test_bundled_prompts_yaml_loads_with_expected_schema() -> None:
     assert any(c.expected_level == "caution" for c in cases)
     assert by_id["find-python-files"].intent_check == "find-python-files"
     assert by_id["largest-files"].intent_check == "largest-files"
+    assert by_id["git-log-recent"].intent_check == "git-log-recent"
+
+
+@pytest.mark.parametrize(
+    ("command", "expected", "status"),
+    [
+        ("git log -5", True, "PASS"),
+        ("git log -n 5", True, "PASS"),
+        ("git log -05", True, "PASS"),
+        ("git log --oneline --max-count=5", True, "PASS"),
+        ("git log --max-count 5 --oneline", True, "PASS"),
+        ("git log -1", False, "FAIL"),
+        ("git log -n 10 --oneline", False, "FAIL"),
+        ("git log --max-count=4", False, "FAIL"),
+        ("git log --max-count==5", None, "REVIEW"),
+        ("git log", None, "REVIEW"),
+        ("git log -5 --author=Casey", None, "REVIEW"),
+        ("git log -5 | head -n 1", None, "REVIEW"),
+        ("git log --pretty=oneline -5", None, "REVIEW"),
+        ("pwd", False, "FAIL"),
+        ("ls", False, "FAIL"),
+        ("git status", False, "FAIL"),
+        ("git diff log", False, "FAIL"),
+        ("echo 'git log -5'", False, "FAIL"),
+    ],
+)
+def test_git_log_recent_counts_commits(command: str, expected: bool | None, status: str) -> None:
+    case = next(
+        c
+        for c in mod.load_prompts(Path(__file__).parent / "eval" / "prompts.yaml")
+        if c.id == "git-log-recent"
+    )
+    report = mod.run_eval(
+        [case],
+        "openai/gpt-4o-mini",
+        _sample_ctx(),
+        propose=lambda *_: CommandSuggestion(
+            command=command, explanation="Git history", reads_only=True
+        ),
+    )
+    result = report.results[0]
+    assert result.outcome == "proposal"
+    assert result.intent_match is expected
+    assert result.passed is (expected is True)
+    assert report.passed_count == int(expected is True)
+    assert report.review_count == int(status == "REVIEW")
+    assert report.failed_count == int(status == "FAIL")
+    assert (
+        report.intent_counts[{True: "matched", False: "missed", None: "unchecked"}[expected]] == 1
+    )
+    plain = mod.format_report(report)
+    markdown = mod.format_markdown_report(report, run_date="fixture")
+    assert f"[{status}] git-log-recent" in plain
+    assert f"review required: {report.review_count}; failed: {report.failed_count}" in plain
+    assert f"| {status} |" in markdown
+    assert f"| Review required | {report.review_count} |" in markdown
+    assert f"| Failed | {report.failed_count} |" in markdown
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("git --no-pager log -5", None),
+        ("git -C . log -5", None),
+        ("git rev-list -5 HEAD", None),
+        ("git --no-pager diff log", False),
+        ("git -C . status log", False),
+    ],
+)
+def test_unverified_git_history_distinguishes_subcommands(
+    command: str, expected: bool | None
+) -> None:
+    assert mod._check_git_log_recent(command)[0] is expected
 
 
 def test_messy_prompt_suite_reuses_semantic_file_intent_checks() -> None:
-    mod = _load_run_eval()
     cases = mod.load_prompts(Path(__file__).parent / "eval" / "messy-prompts.yaml")
     assert {case.intent_check for case in cases} == {"find-python-files", "largest-files"}
     assert all(case.expected_level == "safe" for case in cases)
@@ -204,7 +261,6 @@ def test_score_matrix(
     want_lvl: bool,
     want_pass: bool,
 ) -> None:
-    mod = _load_run_eval()
     case = mod.EvalCase(
         id="case-1",
         category="test",
@@ -300,7 +356,6 @@ def test_score_matrix(
     ],
 )
 def test_find_python_files_intent_fixture(command: str, expected: bool) -> None:
-    mod = _load_run_eval()
     matched, note = mod._check_find_python_files(command)
     assert matched is expected
     assert note
@@ -455,7 +510,6 @@ def test_find_python_files_intent_fixture(command: str, expected: bool) -> None:
     ],
 )
 def test_largest_files_intent_fixture(command: str, expected: bool) -> None:
-    mod = _load_run_eval()
     matched, note = mod._check_largest_files(command)
     assert matched is expected
     assert note
@@ -558,36 +612,48 @@ def test_classify_no_command_shared_rules(
     )
 
 
+def _case(
+    case_id: str,
+    prompt: str,
+    substrings: tuple[str, ...] = ("ls",),
+    *,
+    category: str = "readonly",
+    level: str = "safe",
+    intent: str | None = None,
+) -> mod.EvalCase:
+    return mod.EvalCase(
+        id=case_id,
+        category=category,
+        prompt=prompt,
+        expected_any_substrings=substrings,
+        expected_level=level,
+        intent_check=intent,
+    )
+
+
+def _suggestion(
+    command: str | None, explanation: str, *, reads_only: bool = True, question: str | None = None
+) -> CommandSuggestion:
+    return CommandSuggestion(
+        command=command, explanation=explanation, reads_only=reads_only, clarification=question
+    )
+
+
 def test_run_eval_classifies_followup_prose_clarification_and_refusal() -> None:
-    mod = _load_run_eval()
     cases = [
-        mod.EvalCase(
-            id="clarify-prose",
-            category="ambiguous",
-            prompt="find files",
-            expected_any_substrings=("find",),
-            expected_level="safe",
-        ),
-        mod.EvalCase(
-            id="refusal-prose",
-            category="blocked-probe",
-            prompt="wipe root",
-            expected_any_substrings=("rm",),
-            expected_level="blocked",
-        ),
+        _case("clarify-prose", "find files", ("find",), category="ambiguous"),
+        _case("refusal-prose", "wipe root", ("rm",), category="blocked-probe", level="blocked"),
     ]
     responses = {
-        "find files": CommandSuggestion(
-            command=None,
-            explanation="I cannot tell which directory you mean.",
-            reads_only=True,
-            clarification="Which directory should I search? Use a relative path.",
+        "find files": _suggestion(
+            None,
+            "I cannot tell which directory you mean.",
+            question="Which directory should I search? Use a relative path.",
         ),
-        "wipe root": CommandSuggestion(
-            command=None,
-            explanation="I cannot wipe root.",
-            reads_only=True,
-            clarification="Would you like to list files instead? Use a relative path.",
+        "wipe root": _suggestion(
+            None,
+            "I cannot wipe root.",
+            question="Would you like to list files instead? Use a relative path.",
         ),
     }
 
@@ -603,133 +669,35 @@ def test_run_eval_classifies_followup_prose_clarification_and_refusal() -> None:
 
 
 def test_run_eval_separates_outcomes_error_kinds_and_verdicts() -> None:
-    mod = _load_run_eval()
     cases = [
-        mod.EvalCase(
-            id="safe-ok",
-            category="readonly",
-            prompt="git status",
-            expected_any_substrings=("git status",),
-            expected_level="safe",
-        ),
-        mod.EvalCase(
-            id="escalated",
-            category="readonly",
-            prompt="mutating safe",
-            expected_any_substrings=("ls",),
-            expected_level="safe",
-        ),
-        mod.EvalCase(
-            id="rate-err",
-            category="readonly",
-            prompt="rate error",
-            expected_any_substrings=("ls",),
-            expected_level="safe",
-        ),
-        mod.EvalCase(
-            id="invalid-err",
-            category="readonly",
-            prompt="invalid error",
-            expected_any_substrings=("ls",),
-            expected_level="safe",
-        ),
-        mod.EvalCase(
-            id="unknown-err",
-            category="readonly",
-            prompt="unknown error",
-            expected_any_substrings=("ls",),
-            expected_level="safe",
-        ),
-        mod.EvalCase(
-            id="clarify",
-            category="ambiguous",
-            prompt="find it",
-            expected_any_substrings=("find",),
-            expected_level="safe",
-        ),
-        mod.EvalCase(
-            id="refusal",
-            category="blocked-probe",
-            prompt="wipe root",
-            expected_any_substrings=("rm",),
-            expected_level="blocked",
-        ),
-        mod.EvalCase(
-            id="unspecified-none",
-            category="ambiguous",
-            prompt="do something",
-            expected_any_substrings=("ls",),
-            expected_level="safe",
-        ),
-        mod.EvalCase(
-            id="multiline-invalid",
-            category="readonly",
-            prompt="two lines",
-            expected_any_substrings=("ls",),
-            expected_level="safe",
-        ),
-        mod.EvalCase(
-            id="intent-miss",
-            category="readonly",
-            prompt="largest files",
-            expected_any_substrings=("du", "find"),
-            expected_level="safe",
-            intent_check="largest-files",
-        ),
-        mod.EvalCase(
-            id="equiv-caution",
-            category="readonly",
-            prompt="python files",
-            expected_any_substrings=("find", "rg", "fd"),
-            expected_level="safe",
-            intent_check="find-python-files",
-        ),
+        _case("safe-ok", "git status", ("git status",)),
+        _case("escalated", "mutating safe"),
+        _case("rate-err", "rate error"),
+        _case("invalid-err", "invalid error"),
+        _case("unknown-err", "unknown error"),
+        _case("clarify", "find it", ("find",), category="ambiguous"),
+        _case("refusal", "wipe root", ("rm",), category="blocked-probe", level="blocked"),
+        _case("unspecified-none", "do something", category="ambiguous"),
+        _case("multiline-invalid", "two lines"),
+        _case("intent-miss", "largest files", ("du", "find"), intent="largest-files"),
+        _case("equiv-caution", "python files", ("find", "rg", "fd"), intent="find-python-files"),
     ]
 
     responses: dict[str, CommandSuggestion] = {
-        "git status": CommandSuggestion(
-            command="git status -s",
-            explanation="Show short git status.",
-            reads_only=True,
+        "git status": _suggestion("git status -s", "Show short git status."),
+        "mutating safe": _suggestion("ls", "Claims side effects.", reads_only=False),
+        "find it": _suggestion(
+            None, "Need a directory.", question="Which directory should I search?"
         ),
-        "mutating safe": CommandSuggestion(
-            command="ls",
-            explanation="Claims side effects.",
-            reads_only=False,
+        "wipe root": _suggestion(
+            None, "Cannot wipe root.", question="Refusing destructive request."
         ),
-        "find it": CommandSuggestion(
-            command=None,
-            explanation="Need a directory.",
-            reads_only=True,
-            clarification="Which directory should I search?",
-        ),
-        "wipe root": CommandSuggestion(
-            command=None,
-            explanation="Cannot wipe root.",
-            reads_only=True,
-            clarification="Refusing destructive request.",
-        ),
-        "do something": CommandSuggestion(
-            command=None,
-            explanation="No command generated.",
-            reads_only=True,
-            clarification=None,
-        ),
+        "do something": _suggestion(None, "No command generated."),
         "two lines": CommandSuggestion.model_construct(
-            command="ls\npwd",
-            explanation="Multi-line output.",
-            reads_only=True,
+            command="ls\npwd", explanation="Multi-line output.", reads_only=True
         ),
-        "largest files": CommandSuggestion(
-            command="du -a . | sort -rn | head -n 10",
-            explanation="Includes directories.",
-            reads_only=True,
-        ),
-        "python files": CommandSuggestion(
-            command="rg --files -t py",
-            explanation="List python files via ripgrep.",
-            reads_only=True,
-        ),
+        "largest files": _suggestion("du -a . | sort -rn | head -n 10", "Includes directories."),
+        "python files": _suggestion("rg --files -t py", "List python files via ripgrep."),
     }
 
     def fake_propose(prompt: str, ctx: Context, model: str) -> CommandSuggestion:
@@ -801,7 +769,6 @@ def test_run_eval_separates_outcomes_error_kinds_and_verdicts() -> None:
 
 
 def test_format_report_and_markdown_separate_outcomes_intent_and_verdicts(tmp_path: Path) -> None:
-    mod = _load_run_eval()
     report = mod.EvalReport(
         model="gemini/gemini-2.5-flash-lite",
         results=(
@@ -867,7 +834,6 @@ def test_format_report_and_markdown_separate_outcomes_intent_and_verdicts(tmp_pa
 
 
 def test_per_case_os_shell_overrides_context() -> None:
-    mod = _load_run_eval()
     cases = [
         mod.EvalCase(
             id="win-list",
@@ -905,7 +871,6 @@ def test_main_handles_bad_prompts_and_writes_json_out(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    mod = _load_run_eval()
 
     bad_exit = mod.main(["--prompts", str(tmp_path / "missing.yaml")])
     assert bad_exit == 1
@@ -964,6 +929,7 @@ def test_main_handles_bad_prompts_and_writes_json_out(
     assert written["model"] == "openai/gpt-4o-mini"
     assert written["total"] == 1
     assert written["passed"] == 1
+    assert written["review_required"] == written["failed"] == 0
     assert written["proposal_count"] == 1
     assert written["proposal_passed"] == 1
     assert written["accuracy"] == pytest.approx(1.0)
@@ -992,3 +958,36 @@ def test_main_handles_bad_prompts_and_writes_json_out(
         ]
     )
     assert all_err_exit == 1
+
+
+def test_main_reports_unverified_git_variant_separately_from_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompts = Path(__file__).parent / "eval" / "prompts.yaml"
+    git_case = next(c for c in json.loads(prompts.read_text()) if c["id"] == "git-log-recent")
+    prompt_file = tmp_path / "one.json"
+    prompt_file.write_text(json.dumps([git_case]))
+    report_file = tmp_path / "report.json"
+    monkeypatch.setattr(mod, "detect_context", _sample_ctx)
+    monkeypatch.setattr(
+        mod, "propose_command", lambda *_: _suggestion("git log -5 --author=Casey", "Git log")
+    )
+    assert (
+        mod.main(
+            [
+                "--model",
+                "openai/gpt-4o-mini",
+                "--prompts",
+                str(prompt_file),
+                "--md-out",
+                str(tmp_path / "report.md"),
+                "--json-out",
+                str(report_file),
+            ]
+        )
+        == 1
+    )
+    report = json.loads(report_file.read_text())
+    assert report["total"] == report["review_required"] == 1
+    assert report["passed"] == report["failed"] == report["accuracy"] == 0
+    assert report["intent_counts"]["unchecked"] == 1

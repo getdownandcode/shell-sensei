@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Corrected follow-up approval and command confirmation behavior.
 - Represented a leading awk literal tab field separator using equivalent printable Bash/Zsh syntax, preserving argument bytes. Other nonprintable commands remain rejected.
 - Fixed false-positive safety classifications and credential handling, including local Docker PostgreSQL environment references, sensitive paths and output redaction.
-- Hardened JSON parsing, subprocess capture, config input and writes, and evaluation grading.
+- Hardened JSON parsing, subprocess capture, config input and writes, and evaluation grading. Added validated response kinds with legacy fallback and an explicit Git history count check.
 
 ### Security
 

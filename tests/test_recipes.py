@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from shell_sensei.models import Context
+from shell_sensei import recipes as recipes_module
+from shell_sensei.models import Context, Verdict
 from shell_sensei.recipes import (
     RecipeError,
     RecipePreview,
@@ -21,10 +22,22 @@ from shell_sensei.recipes import (
     preview_recipe_save,
     save_recipe,
 )
+from shell_sensei.safety import classify as real_classify
 
 
 def _ctx(shell: str = "zsh", os_name: str = "macOS") -> Context:
     return Context(os=os_name, shell=shell, cwd="/Users/dev/project", tools=["git", "ls"])
+
+
+def _spy_classify(monkeypatch: pytest.MonkeyPatch) -> list[Context]:
+    seen_contexts: list[Context] = []
+
+    def spy(command: str, ctx: Context) -> Verdict:
+        seen_contexts.append(ctx)
+        return real_classify(command, ctx)
+
+    monkeypatch.setattr(recipes_module, "classify", spy)
+    return seen_contexts
 
 
 def test_load_recipes_parses_literal_single_line_commands(tmp_path: Path) -> None:
@@ -133,9 +146,6 @@ def test_load_recipes_rejects_invalid_schema_and_entries(
 def test_preview_recipe_classifies_with_detected_shell_and_literal_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from shell_sensei import recipes as recipes_module
-    from shell_sensei.safety import classify as real_classify
-
     recipe_file = tmp_path / "recipes.toml"
     recipe_file.write_text(
         "[recipes]\n"
@@ -146,13 +156,7 @@ def test_preview_recipe_classifies_with_detected_shell_and_literal_command(
         encoding="utf-8",
     )
 
-    seen_contexts: list[Context] = []
-
-    def spy_classify(command: str, ctx: Context) -> object:
-        seen_contexts.append(ctx)
-        return real_classify(command, ctx)
-
-    monkeypatch.setattr(recipes_module, "classify", spy_classify)
+    seen_contexts = _spy_classify(monkeypatch)
 
     ps_ctx = _ctx(shell="powershell", os_name="Windows")
     ps_preview = preview_recipe("status", recipe_file, ps_ctx)
@@ -301,16 +305,7 @@ def test_preview_recipe_save_refuses_known_secret_from_sensitive_env_var(
 def test_preview_recipe_save_classifies_with_detected_shell_and_refuses_safety_cases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from shell_sensei import recipes as recipes_module
-    from shell_sensei.safety import classify as real_classify
-
-    seen_contexts: list[Context] = []
-
-    def spy_classify(command: str, ctx: Context) -> object:
-        seen_contexts.append(ctx)
-        return real_classify(command, ctx)
-
-    monkeypatch.setattr(recipes_module, "classify", spy_classify)
+    seen_contexts = _spy_classify(monkeypatch)
     ctx = _ctx(shell="zsh")
     target = tmp_path / "recipes.toml"
 

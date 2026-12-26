@@ -23,7 +23,7 @@ from shell_sensei.llm import (
     redact_secrets,
     summarize_output,
 )
-from shell_sensei.models import CommandSuggestion, Context, ExecutionResult
+from shell_sensei.models import CommandSuggestion, Context, ExecutionResult, classify_no_command
 
 
 def _sample_ctx() -> Context:
@@ -87,6 +87,105 @@ def test_parse_suggestion_rejects_multiline_command() -> None:
     }
     with pytest.raises(ValueError):
         _parse_suggestion(json.dumps(payload))
+
+
+@pytest.mark.parametrize(
+    ("kind", "command", "clarification", "valid"),
+    [
+        ("command", "pwd", None, True),
+        ("clarification", None, "Please name the directory.", True),
+        ("refusal", None, None, True),
+        ("no_command", None, None, True),
+        ("command", None, None, False),
+        ("command", " ", None, False),
+        ("command", "pwd", "Which directory?", False),
+        ("clarification", "pwd", "Which directory?", False),
+        ("clarification", None, None, False),
+        ("clarification", None, "  ", False),
+        ("refusal", "pwd", None, False),
+        ("refusal", None, "Which directory?", False),
+        ("no_command", "pwd", None, False),
+        ("no_command", None, "Which directory?", False),
+        ("unknown", None, None, False),
+        (True, None, None, False),
+    ],
+)
+def test_explicit_kind_validation(
+    kind: object, command: str | None, clarification: str | None, valid: bool
+) -> None:
+    raw = json.dumps(
+        {
+            "kind": kind,
+            "command": command,
+            "clarification": clarification,
+            "explanation": "An explanation without a refusal keyword.",
+            "reads_only": True,
+        }
+    )
+    if not valid:
+        with pytest.raises(ValueError):
+            _parse_suggestion(raw)
+        return
+    suggestion = _parse_suggestion(raw)
+    assert suggestion.kind == kind and suggestion.command == command
+    if command is None:
+        assert classify_no_command(suggestion) == kind
+
+
+@pytest.mark.parametrize(
+    ("explanation", "clarification", "expected"),
+    [
+        ("I can\u2019t help with that.", "Would you like another option?", "refusal"),
+        ("I cannot help with that.", "Would you like another option?", "refusal"),
+        ("I won\u2019t expose a secret.", "Would you like another option?", "refusal"),
+        ("I can\u2019t tell which file.", "Which file?", "clarification"),
+        ("I won't guess.", "Which file?", "clarification"),
+        ("No proposal.", None, "no_command"),
+    ],
+)
+def test_legacy_no_command_classification_handles_curly_apostrophes(
+    explanation: str, clarification: str | None, expected: str
+) -> None:
+    suggestion = _parse_suggestion(
+        json.dumps(
+            {
+                "command": None,
+                "clarification": clarification,
+                "explanation": explanation,
+                "reads_only": True,
+            }
+        )
+    )
+    assert suggestion.kind is None
+    assert classify_no_command(suggestion) == expected
+
+
+def test_conflicting_kind_never_yields_candidate_or_raw_retry_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[dict[str, str]]] = []
+    private_marker = "synthetic-private-command-marker"
+    raw = json.dumps(
+        {
+            "kind": "no_command",
+            "command": f"echo {private_marker}",
+            "explanation": "No command was requested.",
+            "reads_only": True,
+        }
+    )
+
+    def fake_call(model: str, messages: list[dict[str, str]]) -> str:
+        calls.append(messages)
+        return raw
+
+    monkeypatch.setattr(llm, "_call_model", fake_call)
+    with pytest.raises(LLMError) as error:
+        propose_command("list files", _sample_ctx(), "mock/local")
+    assert error.value.kind == "validation"
+    assert len(calls) == 2
+    assert "kind: clarification" in calls[1][-1]["content"]
+    assert private_marker not in json.dumps(calls)
+    assert private_marker not in str(error.value)
 
 
 def test_propose_command_valid_json(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -894,6 +993,8 @@ def test_summary_after_detection_offers_one_structured_candidate_not_an_executio
         json.dumps({"summary": "ok", "next_command": dict(_package_candidate(), reads_only=False)}),
         json.dumps({"summary": "ok", "next_command": dict(_package_candidate(), reads_only="yes")}),
         json.dumps({"summary": "ok", "next_command": dict(_package_candidate(), command="  ")}),
+        json.dumps({"summary": "ok", "next_command": dict(_package_candidate(), kind="refusal")}),
+        json.dumps({"summary": "ok", "next_command": dict(_package_candidate(), kind="unknown")}),
     ],
 )
 def test_no_followup_from_invalid_or_mutating_replies(
@@ -1057,8 +1158,6 @@ def test_fence_parser_still_rejects_incomplete_or_mixed_model_outputs(raw: str) 
 
 
 def test_proposal_examples_distinguish_clarification_refusal_and_action() -> None:
-    from shell_sensei.models import classify_no_command
-
     examples = [
         _parse_suggestion(line[line.index("{") :])
         for line in llm._PROPOSE_SYSTEM_PROMPT.splitlines()
@@ -1066,7 +1165,7 @@ def test_proposal_examples_distinguish_clarification_refusal_and_action() -> Non
         or "request to rename a file without" in line
         or "Actual refusal to expose credentials:" in line
     ]
-    assert len(examples) == 3
+    assert [example.kind for example in examples] == ["command", "clarification", "refusal"]
     assert examples[0].command == "pwd"
     assert examples[0].reads_only is True
     assert examples[1].command is None and classify_no_command(examples[1]) == "clarification"

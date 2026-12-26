@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 RiskLevel = Literal["safe", "caution", "blocked"]
 NoCommandKind = Literal["clarification", "refusal", "no_command"]
@@ -33,8 +33,7 @@ _MISSING_DETAIL_RE = re.compile(
 
 def _has_refusal_text(text: str, *, allow_missing_detail: bool = False) -> bool:
     """Return True for refusal wording, ignoring ambiguity or missing-detail phrases."""
-    if not text:
-        return False
+    text = text.replace("\u2019", "'").replace("\u2018", "'")
     cleaned = _UNCERTAINTY_RE.sub("", text)
     if allow_missing_detail:
         cleaned = _MISSING_DETAIL_RE.sub("", cleaned)
@@ -53,6 +52,9 @@ class Context(BaseModel):
 class CommandSuggestion(BaseModel):
     """Structured command proposal returned by the LLM."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    kind: Literal["command", "clarification", "refusal", "no_command"] | None = None
     command: str | None = None
     explanation: str
     reads_only: bool
@@ -69,6 +71,23 @@ class CommandSuggestion(BaseModel):
             raise ValueError("command must be a single line")
         return value
 
+    @model_validator(mode="after")
+    def _validate_kind(self) -> CommandSuggestion:
+        """Check explicit response tags without breaking older untagged providers."""
+        if self.kind is None:
+            return self
+        if self.kind == "command":
+            if not self.command or not self.command.strip() or self.clarification is not None:
+                raise ValueError("command kind requires a command and null clarification")
+        elif self.command is not None:
+            raise ValueError("non-command kind requires null command")
+        elif self.kind == "clarification":
+            if not self.clarification or not self.clarification.strip():
+                raise ValueError("clarification kind requires clarification text")
+        elif self.clarification is not None:
+            raise ValueError("refusal or no_command kind requires null clarification")
+        return self
+
 
 class ClarificationContext(BaseModel):
     """In-memory state for one pending interactive clarification question."""
@@ -81,10 +100,10 @@ class ClarificationContext(BaseModel):
 def classify_no_command(suggestion: CommandSuggestion) -> NoCommandKind:
     """Classify a no-command response consistently for both CLI and benchmark.
 
-    Treats explicit refusals as refusals even when followed by an offer or
-    question, accepts structured clarifying questions (including ordinary
-    follow-up prose), and leaves unspecified replies as 'no_command'.
+    Prefer the validated kind; legacy untagged replies still use text heuristics.
     """
+    if suggestion.kind is not None and suggestion.kind != "command":
+        return suggestion.kind
     clarification = (suggestion.clarification or "").strip()
     explanation = suggestion.explanation.strip()
     has_question = bool(clarification and _QUESTION_RE.search(clarification))

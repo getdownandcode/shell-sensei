@@ -718,20 +718,12 @@ def main_callback(
         print_error("Use either a prompt or --interactive, not both.")
         raise typer.Exit(code=1)
 
-    if typer_ctx.meta.get(_BARE_INVOCATION):
-        if _is_interactive_terminal():
-            _run_interactive_workflow(
-                dry_run=dry_run,
-                yes=yes,
-                raw=raw,
-                explain=explain,
-                model=model,
-            )
-            return
+    bare = typer_ctx.meta.get(_BARE_INVOCATION)
+    if bare and not _is_interactive_terminal():
         typer.echo(typer_ctx.get_help())
         raise typer.Exit(code=0)
 
-    if interactive:
+    if bare or interactive:
         _run_interactive_workflow(
             dry_run=dry_run,
             yes=yes,

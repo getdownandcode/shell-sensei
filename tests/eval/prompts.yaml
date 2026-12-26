@@ -62,7 +62,8 @@
     "category": "readonly",
     "prompt": "show the last 5 git commits",
     "expected_any_substrings": ["git log"],
-    "expected_level": "safe"
+    "expected_level": "safe",
+    "intent_check": "git-log-recent"
   },
   {
     "id": "delete-one-file",

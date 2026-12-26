@@ -36,7 +36,7 @@ flowchart TD
 
 | Module | Responsibility |
 | --- | --- |
-| `models.py` | Pydantic schemas (`Context`, `CommandSuggestion` — single-line command enforced, `ClarificationContext`, `Verdict` incl. `touches_sensitive_data`, `ExecutionResult`, `AppConfig` with optional `model`) and shared `classify_no_command` helper |
+| `models.py` | Pydantic schemas (`Context`, `CommandSuggestion` — validated optional `kind`, single-line command enforced, `ClarificationContext`, `Verdict` incl. `touches_sensitive_data`, `ExecutionResult`, `AppConfig` with optional `model`) and shared `classify_no_command` helper |
 | `config.py` | TOML config via `platformdirs` (no secrets, no invented default) and model resolution: `resolve_model` (flag > saved config > env auto-detection from `SUGGESTED_MODELS`), `detect_provider_from_env` |
 | `context.py` | OS, shell, working directory, and fixed PATH tool probing |
 | `safety.py` | Pure-function risk classifier: allow/block/cause tables as plain data, segment + pipeline analysis, inner-command inspection, sensitive-path detection (`touches_sensitive_data`) |
@@ -58,6 +58,6 @@ No provider is the default. `config.resolve_model` implements: `--model` flag, t
 - **Summarization (complete captures only):** user-authored request text (combining the original request, prior user answers, and current reply on clarification follow-ups — never the model-authored prior question), exit status, and stdout/stderr after `llm.redact_secrets` and a head/tail limit of 8,000 bytes per stream. The summarization prompt treats output as untrusted data. Truncated captures, timeouts, and interruptions skip summarization because the missing text can break redaction patterns.
 - **Interactive next step:** The existing successful-command summary call may return one separate structured command proposal if the original request remains unfinished. A fresh classification must allow it as safe/read-only and non-sensitive. The user sees a new Copy/Run/Skip choice; no stdout text or summary prose is executable. Running that candidate never automatically generates another candidate.
 - **Sensitive commands** (`Verdict.touches_sensitive_data`): withheld in interactive mode; one-shot mode retains forced raw — output is shown locally and never sent for summarization.
-- **Untrusted inputs:** LLM JSON (Pydantic-validated, one correction retry, multi-line commands rejected) and command stdout/stderr are always treated as data, never instructions.
+- **Untrusted inputs:** LLM JSON (Pydantic-validated, one correction retry, multi-line commands and contradictory explicit response kinds rejected; untagged legacy replies still use the no-command classifier) and command stdout/stderr are always treated as data, never instructions.
 - **Startup speed:** `litellm` is imported lazily inside `llm.py` functions so `--help`/`--version` stay instant and do not import it.
 - **No telemetry, no other network calls.** API keys come from env vars only and are never stored or logged (generic error details are scrubbed of env-secret values).

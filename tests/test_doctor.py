@@ -21,10 +21,12 @@ from shell_sensei.llm import LLMError
 from shell_sensei.models import AppConfig, Context
 
 
-def _clear_all_api_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture(autouse=True)
+def _isolate_doctor_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for env_names in API_KEY_ENVS.values():
         for name in env_names:
             monkeypatch.delenv(name, raising=False)
+    _mock_context(monkeypatch)
 
 
 def _mock_context(monkeypatch: pytest.MonkeyPatch, tools: list[str] | None = None) -> None:
@@ -62,8 +64,6 @@ def test_api_key_envs_for_model(model: str, expected: tuple[str, ...]) -> None:
 def test_run_doctor_all_ok_hides_secret_value(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _clear_all_api_keys(monkeypatch)
-    _mock_context(monkeypatch)
     secret = "sk-test-secret-value-987654"
     monkeypatch.setenv("OPENAI_API_KEY", secret)
 
@@ -95,7 +95,6 @@ def test_run_doctor_all_ok_hides_secret_value(
 def test_run_doctor_missing_key_errors_and_skips_ping(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _clear_all_api_keys(monkeypatch)
     _mock_context(monkeypatch, tools=[])
 
     cfg_path = tmp_path / "config.toml"
@@ -118,9 +117,6 @@ def test_run_doctor_missing_key_errors_and_skips_ping(
 def test_run_doctor_unknown_provider_warns_and_skips_ping(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _clear_all_api_keys(monkeypatch)
-    _mock_context(monkeypatch)
-
     cfg_path = tmp_path / "config.toml"
     save_config(AppConfig(model="ollama/llama3"), cfg_path)
 
@@ -138,19 +134,51 @@ def test_run_doctor_unknown_provider_warns_and_skips_ping(
     assert report.checks[2].detail.startswith("skipped:")
 
 
-@pytest.mark.parametrize("secret", ["gsk_secret_token_do_not_expose", "X@987"])
-def test_run_doctor_ping_llm_error_marks_model_error_without_key_leak(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secret: str
+@pytest.mark.parametrize(
+    ("provider_key", "model", "secret", "error_type", "message"),
+    [
+        pytest.param(
+            "GROQ_API_KEY",
+            "groq/llama-3.3-70b",
+            "gsk_secret_token_do_not_expose",
+            LLMError,
+            "Unauthorized with key",
+            id="llm-error",
+        ),
+        pytest.param(
+            "GROQ_API_KEY",
+            "groq/llama-3.3-70b",
+            "X@987",
+            LLMError,
+            "Unauthorized with key",
+            id="short-secret",
+        ),
+        pytest.param(
+            "ANTHROPIC_API_KEY",
+            "anthropic/claude-3-5-sonnet",
+            "sk-ant-secret-xyz",
+            RuntimeError,
+            "boom",
+            id="unexpected-error",
+        ),
+    ],
+)
+def test_run_doctor_ping_error_without_key_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_key: str,
+    model: str,
+    secret: str,
+    error_type: type[Exception],
+    message: str,
 ) -> None:
-    _clear_all_api_keys(monkeypatch)
-    _mock_context(monkeypatch)
-    monkeypatch.setenv("GROQ_API_KEY", secret)
+    monkeypatch.setenv(provider_key, secret)
 
     cfg_path = tmp_path / "config.toml"
-    save_config(AppConfig(model="groq/llama-3.3-70b"), cfg_path)
+    save_config(AppConfig(model=model), cfg_path)
 
     def failing_ping(model: str) -> None:
-        raise LLMError(f"Unauthorized with key {secret}")
+        raise error_type(f"{message} {secret}")
 
     report = run_doctor(cfg_path, ping=failing_ping)
 
@@ -161,34 +189,9 @@ def test_run_doctor_ping_llm_error_marks_model_error_without_key_leak(
     assert secret not in model_check.detail
 
 
-def test_run_doctor_ping_unexpected_exception_uses_generic_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _clear_all_api_keys(monkeypatch)
-    _mock_context(monkeypatch)
-    secret = "sk-ant-secret-xyz"
-    monkeypatch.setenv("ANTHROPIC_API_KEY", secret)
-
-    cfg_path = tmp_path / "config.toml"
-    save_config(AppConfig(model="anthropic/claude-3-5-sonnet"), cfg_path)
-
-    def crashing_ping(model: str) -> None:
-        raise RuntimeError(f"boom {secret}")
-
-    report = run_doctor(cfg_path, ping=crashing_ping)
-
-    assert report.ok is False
-    model_check = report.checks[2]
-    assert model_check.status == "error"
-    assert secret not in model_check.detail
-
-
 def test_run_doctor_bad_config_marks_config_error_and_skips_downstream(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _clear_all_api_keys(monkeypatch)
-    _mock_context(monkeypatch)
-
     bad_cfg = tmp_path / "config.toml"
     bad_cfg.write_text("model = [broken\n", encoding="utf-8")
 
@@ -302,8 +305,6 @@ def test_key_setup_hint_unknown_or_bare_model_never_invents_env_var(
 def test_run_doctor_autodetects_provider_from_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _clear_all_api_keys(monkeypatch)
-    _mock_context(monkeypatch)
     monkeypatch.setenv("GROQ_API_KEY", "gsk-test-secret")
 
     cfg_path = tmp_path / "config.toml"  # intentionally not saved: no saved model
@@ -323,9 +324,6 @@ def test_run_doctor_autodetects_provider_from_env(
 def test_run_doctor_no_saved_model_and_no_env_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _clear_all_api_keys(monkeypatch)
-    _mock_context(monkeypatch)
-
     ping = Mock()
 
     report = run_doctor(tmp_path / "config.toml", ping=ping)
@@ -343,7 +341,6 @@ def test_run_doctor_no_saved_model_and_no_env_errors(
 def test_unavailable_work_directory_is_reported_without_traceback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _clear_all_api_keys(monkeypatch)
 
     def missing_cwd() -> Context:
         raise FileNotFoundError("working directory no longer exists")
@@ -357,8 +354,6 @@ def test_unavailable_work_directory_is_reported_without_traceback(
 def test_doctor_does_not_show_or_ping_model_containing_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _clear_all_api_keys(monkeypatch)
-    _mock_context(monkeypatch)
     secret = "SYNTHETIC_MODEL_INPUT_ONLY_4678"
     monkeypatch.setenv("OPENROUTER_API_KEY", secret)
     target = tmp_path / "config.toml"
