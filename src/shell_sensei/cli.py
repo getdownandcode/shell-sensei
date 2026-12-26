@@ -828,12 +828,12 @@ def config(
     raise typer.Exit(code=0)
 
 
+_RecipeFile = Annotated[Path, typer.Option("--file", help="Path to a local TOML recipe file.")]
+
+
 @recipes_app.command("list")
 def recipes_list(
-    file: Annotated[
-        Path,
-        typer.Option("--file", help="Path to a local TOML recipe file."),
-    ],
+    file: _RecipeFile,
 ) -> None:
     """List literal recipe names from an explicit local TOML file."""
     try:
@@ -856,10 +856,7 @@ def recipes_preview(
         str,
         typer.Argument(help="Literal recipe name from the [recipes] table."),
     ],
-    file: Annotated[
-        Path,
-        typer.Option("--file", help="Path to a local TOML recipe file."),
-    ],
+    file: _RecipeFile,
 ) -> None:
     """Preview one literal recipe command with its safety verdict and reasons."""
     try:
@@ -889,10 +886,7 @@ def recipes_save(
         str,
         typer.Argument(help="Literal single-line command to save without executing it."),
     ],
-    file: Annotated[
-        Path,
-        typer.Option("--file", help="Path to a local TOML recipe file."),
-    ],
+    file: _RecipeFile,
 ) -> None:
     """Preview and explicitly confirm saving one literal recipe to a local TOML file."""
     try:

@@ -14,7 +14,13 @@ from shell_sensei import __version__, cli
 from shell_sensei.config import ConfigError
 from shell_sensei.doctor import API_KEY_ENVS, CheckResult, DoctorReport
 from shell_sensei.llm import LLMError
-from shell_sensei.models import AppConfig, CommandSuggestion, Context, ExecutionResult
+from shell_sensei.models import (
+    AppConfig,
+    ClarificationContext,
+    CommandSuggestion,
+    Context,
+    ExecutionResult,
+)
 from shell_sensei.recipes import load_recipes
 
 runner = CliRunner()
@@ -51,6 +57,30 @@ def _patch_basic_env(
 ) -> None:
     monkeypatch.setattr(cli, "load_config", lambda *a, **kw: AppConfig(model=model))
     monkeypatch.setattr(cli, "detect_context", lambda: _sample_ctx(shell=shell))
+
+
+def _successful_empty_run(*args: object, **kwargs: object) -> ExecutionResult:
+    return ExecutionResult(returncode=0, stdout="", stderr="", combined_output="")
+
+
+def _script_clarifications(
+    monkeypatch: pytest.MonkeyPatch, suggestions: list[CommandSuggestion]
+) -> list[tuple[str, ClarificationContext | None]]:
+    """Play the supplied proposals in order and record the actual clarification context."""
+    seen_calls: list[tuple[str, ClarificationContext | None]] = []
+
+    def fake_propose(
+        prompt: str,
+        ctx: Context,
+        model: str,
+        *,
+        prior_clarification: ClarificationContext | None = None,
+    ) -> CommandSuggestion:
+        seen_calls.append((prompt, prior_clarification))
+        return suggestions.pop(0)
+
+    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    return seen_calls
 
 
 def test_version_flag() -> None:
@@ -567,11 +597,7 @@ def test_explain_flag_controls_flag_breakdown_output(monkeypatch: pytest.MonkeyP
             flag_breakdown=["-lh: long format with human-readable sizes"],
         ),
     )
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
-    )
+    monkeypatch.setattr(cli, "run_command", _successful_empty_run)
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "Done.")
 
     without_explain = runner.invoke(cli.app, ["list", "files"])
@@ -1088,11 +1114,7 @@ def test_multiword_prompt_preserves_embedded_flags(monkeypatch: pytest.MonkeyPat
         return CommandSuggestion(command="ls", explanation="List.", reads_only=True)
 
     monkeypatch.setattr(cli, "propose_command", fake_propose)
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
-    )
+    monkeypatch.setattr(cli, "run_command", _successful_empty_run)
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "Done.")
 
     result = runner.invoke(cli.app, ["find", "files", "-name", "*.py"])
@@ -1113,11 +1135,7 @@ def test_root_option_value_matching_subcommand_name_stays_prompt(
         return CommandSuggestion(command="ls", explanation="List.", reads_only=True)
 
     monkeypatch.setattr(cli, "propose_command", fake_propose)
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
-    )
+    monkeypatch.setattr(cli, "run_command", _successful_empty_run)
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "Done.")
 
     result = runner.invoke(cli.app, [*root_options, "list", "files"])
@@ -1155,11 +1173,7 @@ def test_double_dash_separator_routes_prompt_words(monkeypatch: pytest.MonkeyPat
         return CommandSuggestion(command="ls", explanation="List.", reads_only=True)
 
     monkeypatch.setattr(cli, "propose_command", fake_propose)
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
-    )
+    monkeypatch.setattr(cli, "run_command", _successful_empty_run)
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "Done.")
 
     result = runner.invoke(cli.app, ["--", "list", "files"])
@@ -1268,11 +1282,7 @@ def test_interactive_multiple_lines_and_quit(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr(cli, "print_banner", lambda: None)
     monkeypatch.setattr(cli, "propose_command", fake_propose)
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
-    )
+    monkeypatch.setattr(cli, "run_command", _successful_empty_run)
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "ok")
 
     result = runner.invoke(cli.app, ["-i"], input="list files\nr\nshow git status\nr\nquit\n")
@@ -1305,11 +1315,7 @@ def test_interactive_eof_and_keyboard_interrupt_end_session(
 
     monkeypatch.setattr(cli, "print_banner", lambda: None)
     monkeypatch.setattr(cli, "propose_command", fake_propose)
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
-    )
+    monkeypatch.setattr(cli, "run_command", _successful_empty_run)
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "ok")
 
     eof_result = runner.invoke(cli.app, ["--interactive"], input="list files\n")
@@ -1642,10 +1648,7 @@ def test_bare_subprocess_with_redirected_io_prints_help() -> None:
 def test_interactive_clarification_reply_keeps_context_for_one_turn_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from shell_sensei.models import ClarificationContext
-
     _patch_basic_env(monkeypatch, model="openai/gpt-4o-mini")
-    seen_calls: list[tuple[str, ClarificationContext | None]] = []
     summarize_requests: list[str] = []
     run_commands: list[str] = []
     suggestions = [
@@ -1667,16 +1670,6 @@ def test_interactive_clarification_reply_keeps_context_for_one_turn_only(
         ),
     ]
 
-    def fake_propose(
-        prompt: str,
-        ctx: Context,
-        model: str,
-        *,
-        prior_clarification: ClarificationContext | None = None,
-    ) -> CommandSuggestion:
-        seen_calls.append((prompt, prior_clarification))
-        return suggestions.pop(0)
-
     def fake_run(command: str, **kwargs: object) -> ExecutionResult:
         run_commands.append(command)
         return ExecutionResult(
@@ -1691,7 +1684,7 @@ def test_interactive_clarification_reply_keeps_context_for_one_turn_only(
         return "ok"
 
     monkeypatch.setattr(cli, "print_banner", lambda: None)
-    monkeypatch.setattr(cli, "propose_command", fake_propose)
+    seen_calls = _script_clarifications(monkeypatch, suggestions)
     monkeypatch.setattr(cli, "run_command", fake_run)
     monkeypatch.setattr(cli, "summarize_output", fake_summarize)
 
@@ -1719,10 +1712,7 @@ def test_interactive_clarification_reply_keeps_context_for_one_turn_only(
 def test_interactive_second_clarification_preserves_task_and_answers_with_one_question(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from shell_sensei.models import ClarificationContext
-
     _patch_basic_env(monkeypatch)
-    seen_calls: list[tuple[str, ClarificationContext | None]] = []
     summarize_requests: list[str] = []
     suggestions = [
         CommandSuggestion(
@@ -1744,27 +1734,13 @@ def test_interactive_second_clarification_preserves_task_and_answers_with_one_qu
         ),
     ]
 
-    def fake_propose(
-        prompt: str,
-        ctx: Context,
-        model: str,
-        *,
-        prior_clarification: ClarificationContext | None = None,
-    ) -> CommandSuggestion:
-        seen_calls.append((prompt, prior_clarification))
-        return suggestions.pop(0)
-
     def fake_summarize(prompt: str, result: ExecutionResult, model: str) -> str:
         summarize_requests.append(prompt)
         return "ok"
 
     monkeypatch.setattr(cli, "print_banner", lambda: None)
-    monkeypatch.setattr(cli, "propose_command", fake_propose)
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
-    )
+    seen_calls = _script_clarifications(monkeypatch, suggestions)
+    monkeypatch.setattr(cli, "run_command", _successful_empty_run)
     monkeypatch.setattr(cli, "summarize_output", fake_summarize)
 
     result = runner.invoke(cli.app, ["-i"], input="find files\nsrc\n.py\nr\nexit\n")
@@ -1838,11 +1814,7 @@ def test_interactive_cancel_exit_and_non_question_clear_pending_state(
 
     monkeypatch.setattr(cli, "print_banner", lambda: None)
     monkeypatch.setattr(cli, "propose_command", fake_propose)
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
-    )
+    monkeypatch.setattr(cli, "run_command", _successful_empty_run)
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "ok")
 
     res = runner.invoke(
@@ -1863,8 +1835,6 @@ def test_interactive_cancel_exit_and_non_question_clear_pending_state(
 def test_interactive_clarification_reply_keeps_gate_and_confirmation_and_error_clears(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from shell_sensei.models import ClarificationContext
-
     _patch_basic_env(monkeypatch)
     seen_calls: list[tuple[str, ClarificationContext | None]] = []
     confirm_calls: list[str] = []
@@ -2388,11 +2358,7 @@ def test_interactive_clarification_with_followup_prose_retains_untrusted_questio
 
     monkeypatch.setattr(cli, "print_banner", lambda: None)
     monkeypatch.setattr(llm_module, "_call_model", fake_call)
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
-    )
+    monkeypatch.setattr(cli, "run_command", _successful_empty_run)
     monkeypatch.setattr(cli, "summarize_output", fake_summarize)
 
     result = runner.invoke(cli.app, ["-i"], input="find python files\nsrc\nr\nexit\n")
@@ -2413,10 +2379,7 @@ def test_interactive_clarification_with_followup_prose_retains_untrusted_questio
 def test_interactive_refusal_with_followup_prose_skips_pending_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from shell_sensei.models import ClarificationContext
-
     _patch_basic_env(monkeypatch)
-    seen_calls: list[tuple[str, ClarificationContext | None]] = []
     suggestions = [
         CommandSuggestion(
             command=None,
@@ -2431,23 +2394,9 @@ def test_interactive_refusal_with_followup_prose_skips_pending_context(
         ),
     ]
 
-    def fake_propose(
-        prompt: str,
-        ctx: Context,
-        model: str,
-        *,
-        prior_clarification: ClarificationContext | None = None,
-    ) -> CommandSuggestion:
-        seen_calls.append((prompt, prior_clarification))
-        return suggestions.pop(0)
-
     monkeypatch.setattr(cli, "print_banner", lambda: None)
-    monkeypatch.setattr(cli, "propose_command", fake_propose)
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
-    )
+    seen_calls = _script_clarifications(monkeypatch, suggestions)
+    monkeypatch.setattr(cli, "run_command", _successful_empty_run)
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "ok")
 
     result = runner.invoke(cli.app, ["-i"], input="delete /etc\nlist files\nexit\n")
@@ -2459,10 +2408,7 @@ def test_interactive_refusal_with_followup_prose_skips_pending_context(
 def test_interactive_missing_detail_explanation_retains_single_pending_question(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from shell_sensei.models import ClarificationContext
-
     _patch_basic_env(monkeypatch)
-    seen_calls: list[tuple[str, ClarificationContext | None]] = []
     summarize_requests: list[str] = []
     suggestions = [
         CommandSuggestion(
@@ -2478,27 +2424,13 @@ def test_interactive_missing_detail_explanation_retains_single_pending_question(
         ),
     ]
 
-    def fake_propose(
-        prompt: str,
-        ctx: Context,
-        model: str,
-        *,
-        prior_clarification: ClarificationContext | None = None,
-    ) -> CommandSuggestion:
-        seen_calls.append((prompt, prior_clarification))
-        return suggestions.pop(0)
-
     def fake_summarize(prompt: str, result: ExecutionResult, model: str) -> str:
         summarize_requests.append(prompt)
         return "ok"
 
     monkeypatch.setattr(cli, "print_banner", lambda: None)
-    monkeypatch.setattr(cli, "propose_command", fake_propose)
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
-    )
+    seen_calls = _script_clarifications(monkeypatch, suggestions)
+    monkeypatch.setattr(cli, "run_command", _successful_empty_run)
     monkeypatch.setattr(cli, "summarize_output", fake_summarize)
 
     result = runner.invoke(cli.app, ["-i"], input="find python files\nsrc\nr\nexit\n")
@@ -2521,8 +2453,6 @@ def test_interactive_loop_releases_obsolete_pending_context(
 ) -> None:
     import gc
     import weakref
-
-    from shell_sensei.models import ClarificationContext
 
     _patch_basic_env(monkeypatch)
     tracked_questions = {
@@ -2583,11 +2513,7 @@ def test_interactive_loop_releases_obsolete_pending_context(
     monkeypatch.setattr("builtins.input", fake_input)
     monkeypatch.setattr(cli, "print_banner", lambda: None)
     monkeypatch.setattr(cli, "propose_command", fake_propose)
-    monkeypatch.setattr(
-        cli,
-        "run_command",
-        lambda *a, **kw: ExecutionResult(returncode=0, stdout="", stderr="", combined_output=""),
-    )
+    monkeypatch.setattr(cli, "run_command", _successful_empty_run)
     monkeypatch.setattr(cli, "summarize_output", lambda *a, **kw: "ok")
 
     result = runner.invoke(cli.app, ["-i"])

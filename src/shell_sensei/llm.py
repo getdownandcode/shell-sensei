@@ -307,11 +307,6 @@ def _classify_error(exc: Exception, model: str) -> tuple[LLMErrorKind, str]:
     return "generic", f"LLM request failed: {detail}"
 
 
-def _friendly_error_message(exc: Exception, model: str) -> str:
-    """Map provider/network exceptions to concise, actionable messages without leaking keys."""
-    return _classify_error(exc, model)[1]
-
-
 def _extract_content(response: Any) -> str:
     """Extract text content from object- or dict-shaped litellm completion responses."""
     try:

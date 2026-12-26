@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -100,16 +101,12 @@ def test_run_doctor_missing_key_errors_and_skips_ping(
     cfg_path = tmp_path / "config.toml"
     save_config(AppConfig(model="gemini/gemini-3.5-flash-lite"), cfg_path)
 
-    ping_called = False
+    ping = Mock()
 
-    def fail_if_called(model: str) -> None:
-        nonlocal ping_called
-        ping_called = True
-
-    report = run_doctor(cfg_path, ping=fail_if_called)
+    report = run_doctor(cfg_path, ping=ping)
 
     assert report.ok is False
-    assert ping_called is False
+    ping.assert_not_called()
     assert report.checks[0].status == "ok"
     assert report.checks[1].status == "error"
     assert "GEMINI_API_KEY" in report.checks[1].detail
@@ -127,15 +124,11 @@ def test_run_doctor_unknown_provider_warns_and_skips_ping(
     cfg_path = tmp_path / "config.toml"
     save_config(AppConfig(model="ollama/llama3"), cfg_path)
 
-    ping_called = False
+    ping = Mock()
 
-    def fail_if_called(model: str) -> None:
-        nonlocal ping_called
-        ping_called = True
+    report = run_doctor(cfg_path, ping=ping)
 
-    report = run_doctor(cfg_path, ping=fail_if_called)
-
-    assert ping_called is False
+    ping.assert_not_called()
     assert report.ok is True
     assert report.checks[1].status == "warn"
     assert "Unknown provider" in report.checks[1].detail
@@ -199,15 +192,11 @@ def test_run_doctor_bad_config_marks_config_error_and_skips_downstream(
     bad_cfg = tmp_path / "config.toml"
     bad_cfg.write_text("model = [broken\n", encoding="utf-8")
 
-    ping_called = False
+    ping = Mock()
 
-    def fail_if_called(model: str) -> None:
-        nonlocal ping_called
-        ping_called = True
+    report = run_doctor(bad_cfg, ping=ping)
 
-    report = run_doctor(bad_cfg, ping=fail_if_called)
-
-    assert ping_called is False
+    ping.assert_not_called()
     assert report.config is None
     assert report.ok is False
     assert report.checks[0].status == "error"
@@ -337,17 +326,13 @@ def test_run_doctor_no_saved_model_and_no_env_errors(
     _clear_all_api_keys(monkeypatch)
     _mock_context(monkeypatch)
 
-    ping_called = False
+    ping = Mock()
 
-    def fail_if_called(model: str) -> None:
-        nonlocal ping_called
-        ping_called = True
-
-    report = run_doctor(tmp_path / "config.toml", ping=fail_if_called)
+    report = run_doctor(tmp_path / "config.toml", ping=ping)
 
     assert report.model is None
     assert report.model_source is None
-    assert ping_called is False
+    ping.assert_not_called()
     assert report.ok is False
     assert report.checks[1].status == "error"
     assert "GEMINI_API_KEY" in report.checks[1].detail

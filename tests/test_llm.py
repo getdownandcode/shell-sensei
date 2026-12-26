@@ -15,7 +15,6 @@ from shell_sensei import llm
 from shell_sensei.llm import (
     LLMError,
     _call_model,
-    _friendly_error_message,
     _parse_suggestion,
     contains_secret,
     ping_model,
@@ -411,7 +410,7 @@ def test_propose_command_does_not_retry_transport_or_auth_errors(
 def test_friendly_error_message_known_categories(
     exc: Exception, model: str, expected_substrings: list[str]
 ) -> None:
-    msg = _friendly_error_message(exc, model)
+    _, msg = llm._classify_error(exc, model)
     lowered = msg.lower()
     for part in expected_substrings:
         assert part.lower() in lowered
@@ -422,16 +421,14 @@ def test_friendly_error_message_scrubs_env_secret_from_generic_detail(
 ) -> None:
     secret = "sk-sentinel-secret-value-4242"
     monkeypatch.setenv("OPENAI_API_KEY", secret)
-    msg = _friendly_error_message(
-        RuntimeError(f"boom near {secret} happened"), "openai/gpt-4o-mini"
-    )
+    _, msg = llm._classify_error(RuntimeError(f"boom near {secret} happened"), "openai/gpt-4o-mini")
     assert secret not in msg
     assert "[REDACTED]" in msg
 
 
 def test_friendly_error_message_generic_truncates_long_exception() -> None:
     long_exc = RuntimeError("Z" * 350)
-    msg = _friendly_error_message(long_exc, "gemini/gemini-3.5-flash-lite")
+    _, msg = llm._classify_error(long_exc, "gemini/gemini-3.5-flash-lite")
     assert msg.startswith("LLM request failed: ")
     detail = msg.removeprefix("LLM request failed: ")
     assert len(detail) <= 200
@@ -869,7 +866,8 @@ def test_error_classification_does_not_match_rate_inside_generate() -> None:
     assert llm._classify_error(RuntimeError("Cannot generate completion"), "mock")[0] == "generic"
     assert llm._classify_error(RuntimeError("RateLimitError"), "mock")[0] == "rate_limit"
     marker = "sk-fixture-redact-00000"
-    assert marker not in _friendly_error_message(RuntimeError(f"client error {marker}"), "mock")
+    _, message = llm._classify_error(RuntimeError(f"client error {marker}"), "mock")
+    assert marker not in message
 
 
 def test_segmented_model_responses_only_consume_visible_text() -> None:
@@ -904,7 +902,8 @@ def test_uri_userinfo_is_not_returned_to_provider(
     assert userinfo not in redact_secrets(source)
     assert "[REDACTED]@host.example" in redact_secrets(source)
     assert contains_secret(f"git remote add origin '{url}'")
-    assert userinfo not in _friendly_error_message(RuntimeError(source), "mock")
+    _, message = llm._classify_error(RuntimeError(source), "mock")
+    assert userinfo not in message
     calls: list[list[dict[str, str]]] = []
 
     def fake_call(model: str, messages: list[dict[str, str]]) -> str:

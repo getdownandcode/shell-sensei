@@ -105,8 +105,6 @@ def load_recipes(path: Path) -> dict[str, str]:
         if not path.is_file():
             raise RecipeError(f"Recipe path is not a file: '{path}'.")
         data = read_toml_file(path)
-    except RecipeError:
-        raise
     except OSError as exc:
         reason = exc.strerror or type(exc).__name__
         raise RecipeError(f"Could not read recipe file '{path}': {reason}.") from exc
