@@ -147,6 +147,7 @@ def read_interactive_input(*, active: bool = False, pending: bool = False) -> st
 def _build_input_app(
     placeholder: str,
     *,
+    title: str = "Ask Sensei",
     input_stream: Input | None = None,
     output_stream: Output | None = None,
 ) -> Application[str]:
@@ -202,7 +203,7 @@ def _build_input_app(
                 [
                     edge(tl, width=1),
                     edge(horizontal, width=1),
-                    Label(" Ask Sensei ", style="class:title", dont_extend_width=True),
+                    Label(f" {title} ", style="class:title", dont_extend_width=True),
                     edge(horizontal),
                     edge(tr, width=1),
                 ],
@@ -339,25 +340,53 @@ def print_recipe_preview(
     _print_field(output, "reason", format_recipe_value(reasons), "bold cyan", value_style="dim")
 
 
-def _confirm(prompt: str) -> bool:
-    """Ask one yes/no question, treating EOF/interrupt and non-yes answers as decline."""
+def _confirm(prompt: str, *, title: str) -> bool:
+    """Require fresh input for an approval; Enter, EOF and interrupt all decline."""
     try:
-        answer = input(prompt)
+        if not _has_editable_terminal():
+            return input(prompt).strip().lower() in ("y", "yes")
+
+        # input() can report EOF on an idle nonblocking terminal. Use the
+        # event-driven editor for both sides of the action/approval boundary.
+        from prompt_toolkit.input.typeahead import clear_typeahead
+
+        app = _build_input_app("Type y to approve, or press Enter to cancel...", title=title)
+        clear_typeahead(app.input)
+        if sys.platform != "win32":
+            import termios
+
+            # Do not accept a queued second line from before this question.
+            try:
+                termios.tcflush(app.input.fileno(), termios.TCIFLUSH)
+            except (OSError, termios.error):
+                print_error("Terminal input unavailable; confirmation declined.")
+                return False
+        print(prompt.rstrip(), flush=True)
+        while True:
+            answer = app.run().strip().lower()
+            if answer in ("y", "yes"):
+                return True
+            if answer in ("", "n", "no", "cancel"):
+                return False
+            print("Please enter y or n.", flush=True)
+            app.current_buffer.reset()
+            clear_typeahead(app.input)
     except (EOFError, KeyboardInterrupt):
         return False
-    return answer.strip().lower() in ("y", "yes")
 
 
 def confirm_recipe_save(target: Path) -> bool:
     """Require explicit confirmation for every recipe save, returning False on EOF/interrupt."""
-    return _confirm(f"  Save recipe to {format_recipe_value(str(target))}? [y/N]: ")
+    return _confirm(
+        f"  Save recipe to {format_recipe_value(str(target))}? [y/N]: ", title="Confirm Save"
+    )
 
 
 def confirm_copy(command: str) -> bool:
     """Require explicit confirmation before exporting a cautious command."""
-    return _confirm(f"  Copy cautious command `{command}`? [y/N]: ")
+    return _confirm(f"  Copy cautious command `{command}`? [y/N]: ", title="Confirm Copy")
 
 
 def confirm_execution(command: str) -> bool:
     """Prompt the user for explicit confirmation before running a CAUTION command."""
-    return _confirm(f"  Run cautious command `{command}`? [y/N]: ")
+    return _confirm(f"  Run cautious command `{command}`? [y/N]: ", title="Confirm Run")

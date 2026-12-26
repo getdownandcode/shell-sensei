@@ -520,6 +520,16 @@ def _run_interactive_workflow(
             pending = None
             active = None
             continue
+        if pending is None and choice in ("y", "yes", "n", "no"):
+            typer.echo(
+                "No confirmation is pending. "
+                + (
+                    "Choose Copy, Run or Skip first."
+                    if active is not None
+                    else "Describe a new task."
+                )
+            )
+            continue
         if pending is None and choice in actions:
             if active is None:
                 typer.echo("No command to copy or run. Describe what you need first.")

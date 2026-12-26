@@ -2923,3 +2923,111 @@ cli.main()
             if process.poll() is None:
                 process.kill()
             os.close(master)
+
+
+@pytest.mark.parametrize("nonblocking", [False, True], ids=["blocking", "nonblocking"])
+def test_real_terminal_waits_for_fresh_caution_approval(nonblocking: bool) -> None:
+    """Exercise the actual action→approval handoff, not Click's simulated stdin."""
+    if sys.platform == "win32":
+        pytest.skip("POSIX pseudo-terminal")
+
+    import fcntl
+    import os
+    import pty
+    import select
+    import struct
+    import termios
+    import time
+
+    program = """
+from shell_sensei import cli
+from shell_sensei.models import AppConfig, CommandSuggestion, ExecutionResult
+
+cli.load_config = lambda *a, **kw: AppConfig(model="openai/mock")
+def propose(prompt, *args, **kwargs):
+    assert prompt == "list packages", f"Stray text sent to the model: {prompt!r}"
+    return CommandSuggestion(command="python3 -m pip list", explanation="List packages.",
+                             reads_only=True)
+def run(command, **kwargs):
+    assert command == "python3 -m pip list"
+    print("MOCK_RUN", flush=True)
+    return ExecutionResult(returncode=0, stdout="", stderr="", combined_output="")
+def copy(command):
+    assert command == "python3 -m pip list"
+    print("MOCK_COPY", flush=True)
+    return True
+
+cli.propose_command = propose
+cli.run_command = run
+cli.copy_command = copy
+cli.summarize_output = lambda *args, **kw: "Summary."
+cli.main()
+"""
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+    # stdin can be nonblocking in an embedded terminal. Keep output blocking.
+    with open(os.ttyname(slave), "rb", buffering=0) as reader:
+        os.set_blocking(reader.fileno(), not nonblocking)
+        env = {**os.environ, "TERM": "xterm-256color"}
+        env.pop("PROMPT_TOOLKIT_NO_CPR", None)
+        process = subprocess.Popen(
+            [sys.executable, "-u", "-c", program],
+            stdin=reader,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+        )
+    os.close(slave)
+
+    def read_until(needle: bytes, timeout: float = 8.0) -> bytes:
+        data = b""
+        deadline = time.monotonic() + timeout
+        while needle not in data:
+            remaining = max(0, deadline - time.monotonic())
+            if not select.select([master], [], [], remaining)[0]:
+                pytest.fail(f"Timed out waiting for {needle!r}: {data[-1000:]!r}")
+            chunk = os.read(master, 65536)
+            data += chunk
+            if b"\x1b[6n" in chunk:
+                os.write(master, b"\x1b[1;1R")
+        return data
+
+    fresh = b"Describe what you want to do"
+    choose = b"Choose an action"
+    try:
+        read_until(fresh)
+        for action in (b"r", b"c"):
+            for reply in (b"y\r", b"n\r", b"\r", b"\x03", b"\x04"):
+                os.write(master, b"list packages\r")
+                read_until(choose)
+                # A pasted/stale yes sent BEFORE seeing the approval must never authorize.
+                os.write(master, action + b"\ry\r")
+                waiting = read_until(b"Type y to approve")
+                time.sleep(0.08)
+                while select.select([master], [], [], 0)[0]:
+                    waiting += os.read(master, 65536)
+                assert b"Cancelled" not in waiting and b"MOCK_" not in waiting
+                assert fresh not in waiting
+                if reply == b"y\r":
+                    os.write(master, b"maybe\r")
+                    retry = read_until(b"Please enter y or n.")
+                    assert b"MOCK_" not in retry and b"Cancelled" not in retry
+                os.write(master, reply)
+                result = read_until(fresh)
+                if reply == b"y\r":
+                    marker = b"MOCK_RUN" if action == b"r" else b"MOCK_COPY"
+                    assert result.count(marker) == result.count(b"MOCK_") == 1
+                    assert b"Cancelled" not in result
+                else:
+                    assert b"Cancelled;" in result and b"MOCK_" not in result
+
+        # Outside the confirmation, late replies stay local and never reach the model.
+        os.write(master, b"y\r")
+        assert b"No confirmation is pending" in read_until(fresh)
+        os.write(master, b"exit\r")
+        assert process.wait(timeout=8) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        os.close(master)

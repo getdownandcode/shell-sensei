@@ -15,6 +15,7 @@ from shell_sensei.ui import (
     BANNER_LINES,
     _build_input_app,
     _input_placeholder,
+    confirm_execution,
     confirm_recipe_save,
     format_recipe_value,
     print_answer,
@@ -383,3 +384,27 @@ def test_colored_terminal_mouse_edit_inside_frame() -> None:
             if proc.poll() is None:
                 proc.kill()
             os.close(master)
+
+
+def test_confirmation_fails_closed_if_terminal_input_cannot_be_flushed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform == "win32":
+        pytest.skip("POSIX terminal input flush")
+
+    import termios
+
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    with create_pipe_input() as pipe:
+        app = _build_input_app("Approve?", input_stream=pipe, output_stream=DummyOutput())
+        monkeypatch.setattr("shell_sensei.ui._has_editable_terminal", lambda: True)
+        monkeypatch.setattr("shell_sensei.ui._build_input_app", lambda *a, **kw: app)
+        monkeypatch.setattr(app, "run", lambda: pytest.fail("Cannot safely ask for approval"))
+
+        def unavailable(*args: object) -> None:
+            raise termios.error(5, "Input/output error")
+
+        monkeypatch.setattr(termios, "tcflush", unavailable)
+        assert confirm_execution("python3 -m pip list") is False
