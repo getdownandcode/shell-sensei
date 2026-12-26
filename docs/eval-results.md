@@ -17,6 +17,16 @@ uv run python tests/eval/product_matrix.py --live
 uv run python -m tests.eval.live_product_flow --live
 ```
 
+## Extended stress matrix
+
+18 independent multi-constraint prompts cover incident rollups, filtered Git history, quoted paths, nested file exclusions, file size and permission checks, archives, CSV/TSV/JSON aggregation, checksums, shell parsing, symlinks, sorted intersections, and local-listener inspection. The 39 offline tests pass; 17 categories run vetted literal commands in disposable fixtures, with the listener case limited to proposal/classification. Four checked commands exceed 150 characters, including a 347-character aggregation. The 207-character command fits the review/copy workflow at 48 columns without truncation.
+
+The opt-in live sampler separately measures the selected LLM's proposal and explanation quality; unrecognized alternatives require review and never execute automatically.
+
+```bash
+uv run python tests/eval/stress_matrix.py --live --diagnose
+```
+
 ## Legacy proposal benchmark
 
 **Status: baseline not yet run.**
