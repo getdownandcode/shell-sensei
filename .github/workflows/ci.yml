@@ -37,7 +37,8 @@ jobs:
         run: uv run mypy src tests
 
       - name: Run tests
-        run: uv run pytest
+        timeout-minutes: 10
+        run: uv run pytest -vv -o faulthandler_timeout=30
 
       - name: Smoke-test CLI version
         run: uv run shell-sensei --version

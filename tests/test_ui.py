@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,7 @@ from shell_sensei.ui import (
     print_recipe_preview,
     read_interactive_input,
 )
+from tests.pty_helpers import read_until as read_pty_until
 
 
 def test_banner_lines_have_expected_shape() -> None:
@@ -395,15 +397,17 @@ def _colored_terminal(
     import fcntl
     import os
     import pty
-    import select
     import struct
     import termios
-    import time
 
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, width, 0, 0))
+    # A terminal emulator assigns its PTY to the foreground session. Otherwise
+    # macOS bash can acquire the unowned slave and hang it up on exit.
+    program = "import fcntl, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n" + program
     with subprocess.Popen(
         [sys.executable, "-u", "-c", program],
+        start_new_session=True,
         stdin=slave,
         stdout=slave,
         stderr=slave,
@@ -411,26 +415,41 @@ def _colored_terminal(
     ) as proc:
         os.close(slave)
 
-        def read_until(needle: bytes) -> bytes:
-            data = b""
-            deadline = time.monotonic() + 10
-            while needle not in data:
-                remaining = max(0, deadline - time.monotonic())
-                if not select.select([master], [], [], remaining)[0]:
-                    pytest.fail(f"Timed out waiting for the terminal editor: {data!r}")
-                chunk = os.read(master, 65536)
-                data += chunk
-                if b"\x1b[6n" in chunk:
-                    # Emulate a terminal cursor-position response at screen origin.
-                    os.write(master, b"\x1b[1;1R")
-            return data
-
         try:
-            yield proc, master, read_until
+            yield proc, master, partial(read_pty_until, master)
         finally:
             if proc.poll() is None:
                 proc.kill()
             os.close(master)
+
+
+def test_closed_terminal_fails_without_spinning() -> None:
+    with (
+        _colored_terminal("print('child done')") as (_proc, _master, read_until),
+        pytest.raises(EOFError, match="child done"),
+    ):
+        read_until(b"missing marker")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal")
+def test_continuously_readable_terminal_still_obeys_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from tests import pty_helpers
+
+    reader, writer = os.pipe()
+    try:
+        os.write(writer, b"x")  # Remains readable because read_chunk is stubbed.
+        ticks = iter((0.0, 0.2, 1.1))
+        monkeypatch.setattr(pty_helpers, "monotonic", lambda: next(ticks))
+        monkeypatch.setattr(pty_helpers, "read_chunk", lambda _fd: b"x")
+        with pytest.raises(TimeoutError, match="missing marker"):
+            read_pty_until(reader, b"missing marker", timeout=1)
+    finally:
+        os.close(reader)
+        os.close(writer)
 
 
 def test_colored_terminal_mouse_edit_inside_frame() -> None:
@@ -469,10 +488,14 @@ def test_colored_terminal_mouse_edit_inside_frame() -> None:
         assert proc.wait(timeout=10) == 0
 
 
-def test_narrow_cli_shows_full_command_before_and_during_fresh_approval() -> None:
+def test_narrow_cli_shows_full_command_before_and_during_fresh_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Drive the actual bare CLI with a harmless real printf; only the model is offline."""
     import os
 
+    # Exercise the CI/default shell, regardless of the developer's login shell.
+    monkeypatch.setenv("SHELL", "/bin/bash")
     payload = "long-preview-" * 10 + "SENTINEL_END"
     command = f"printf %s {payload}"
     program = f"""

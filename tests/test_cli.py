@@ -23,6 +23,8 @@ from shell_sensei.models import (
     ExecutionResult,
 )
 from shell_sensei.recipes import load_recipes
+from tests.pty_helpers import read_chunk
+from tests.pty_helpers import read_until as read_pty_until
 
 runner = CliRunner()
 
@@ -2496,8 +2498,6 @@ def test_bare_cli_over_real_pty_with_stubbed_provider() -> None:
 
     import os
     import pty
-    import select
-    import time
 
     program = """
 from shell_sensei import cli
@@ -2543,14 +2543,7 @@ cli.main()
         os.close(slave)
 
         def until_prompt() -> str:
-            buf = b""
-            deadline = time.monotonic() + 10
-            while b"sensei> " not in buf:
-                left = deadline - time.monotonic()
-                if left <= 0 or not select.select([master], [], [], left)[0]:
-                    pytest.fail(f"Timed out waiting for the actual CLI prompt: {buf!r}")
-                buf += os.read(master, 4096)
-            return buf.decode("utf-8", errors="replace")
+            return read_pty_until(master, b"sensei> ").decode("utf-8", errors="replace")
 
         try:
             assert "Interactive mode:" in until_prompt()
@@ -2641,17 +2634,7 @@ cli.main()
     os.close(slave)
 
     def read_until(needle: bytes, timeout: float = 8.0) -> bytes:
-        data = b""
-        deadline = time.monotonic() + timeout
-        while needle not in data:
-            remaining = max(0, deadline - time.monotonic())
-            if not select.select([master], [], [], remaining)[0]:
-                pytest.fail(f"Timed out waiting for {needle!r}: {data[-1000:]!r}")
-            chunk = os.read(master, 65536)
-            data += chunk
-            if b"\x1b[6n" in chunk:
-                os.write(master, b"\x1b[1;1R")
-        return data
+        return read_pty_until(master, needle, timeout=timeout)
 
     fresh = b"Describe what you want to do"
     choose = b"Choose an action"
@@ -2666,7 +2649,8 @@ cli.main()
                 waiting = read_until(b"Type y to approve")
                 time.sleep(0.08)
                 while select.select([master], [], [], 0)[0]:
-                    waiting += os.read(master, 65536)
+                    waiting += read_chunk(master)
+                    assert len(waiting) <= 65536, "Unexpected output while awaiting approval"
                 assert b"Cancelled" not in waiting and b"MOCK_" not in waiting
                 assert fresh not in waiting
                 if reply == b"y\r":
